@@ -1319,10 +1319,34 @@ number. A source archive without Git can be built with
 `0.0.0+0.gunknown`. The Release workflow checks the version announced by the
 exe before publishing; the local build also writes it to `version.txt`.
 
+### Agent CLI on this branch
+
+This fork adds local camera control, screen status and world-only PNG captures. The Rust viewer owns the session. A Python 3.10+ standard library client provides one-shot commands and an MCP server over stdio. An unmodified Aurora binary cannot answer those commands.
+
+Build on a machine with the [usual viewer prerequisites](#build). Run from the repository root.
+
+```sh
+cargo build --locked -p aurora-viewer
+python scripts/aurora_cli.py --demo capture --output plaza.png
+python scripts/aurora_cli.py --demo capture --eye 132 119 39 --target 140 130 33 --output plaza-west.png
+python scripts/aurora_cli.py --demo mcp
+```
+
+The client looks for the development binary under `target/debug`. Pass `--viewer PATH` before the subcommand for another build. Each one-shot capture starts a viewer, waits for the world, writes a new PNG, prints JSON metadata and closes the session. Existing files are refused. The `status` subcommand reports the first frame's state and exits, which may be during loading. Use MCP to keep one viewer running across requests.
+
+- **Display**. Hidden by default. Aurora still creates a native window and graphics surface. It needs a desktop session or a suitable virtual display with supported graphics. Use `--show` for interactive prompts. The snapshot uses the offscreen world pass and omits viewer overlays. `--width` and `--height` request logical window units. The returned width and height are the actual image pixels.
+- **Session**. Select `--demo` for the offline world. A human operator can instead supply `--grid aditi --login FIRST LAST` for an existing Aurora account. Use `--grid agni` for the main grid. Aurora handles saved login and MFA. Never pass a password. A required interactive prompt will time out in hidden mode. A live session uses the normal viewer profile and is subject to grid rules, including [scripted agent identification](https://wiki.secondlife.com/wiki/Linden_Lab_Official:Scripted_Agent_Policy). No grid connection is required for tests.
+- **Camera**. Eye and target are region-local XYZ coordinates in metres with Z up. Supply both or neither. Capture waits for the world, a fresh texture demand pass, settled visible textures, geometry and graphics settings. After 45 seconds of waiting for those checks the viewer returns `scene_timeout`. A successful capture cannot guarantee that a simulator has already sent every object. The controller defaults to 120 seconds per operation including startup. A pipe timeout retires the session to prevent a late reply being used for another request.
+- **MCP**. Set the command to `python` and arguments to `["/absolute/path/to/scripts/aurora_cli.py", "--demo", "mcp"]`. Tools are `aurora_status`, `aurora_camera` (eye and target arrays), `aurora_capture` (optional eye and target) and `aurora_reset`. The first tool starts one viewer. Images return as PNG content directly to the caller. Closing stdin ends the session. No network listener is opened by the controller. The viewer still needs its normal network access for live use.
+- **Scope**. This first increment has no mesh uploads, object edits or spending commands. No tool accepts a password or a file destination. Only the one-shot CLI writes PNGs.
+
+Run the controller tests with `python scripts/test_aurora_cli.py`. They use a simulated child process. After building, run `python scripts/test_aurora_cli.py --smoke` to request two different views of the offline plaza, verify the responses, reset the camera and check for a clean exit. To inspect a capture visually use the commands above. Add `--verbose` before the subcommand for local viewer diagnostics, which may include private session information.
+
 ### Command line
 
 | Argument | Effect |
 |---|---|
+| `--agent-stdio` or `--agent-stdio=hidden` | Run the fork's local viewer pipe with a visible or hidden window. The client above sets this flag. |
 | `--title <text>` | Names the window "Aurora Viewer <version> - <text> (Dev)" and its log file |
 | `--fps-limit <fps>` | Caps this instance at 1–500 fps without changing saved preferences |
 | `--vr-mode=first-person\|avatar\|flycam` | Starting camera mode when used with `--vr` |

@@ -22,6 +22,9 @@ use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Default)]
 pub struct Cli {
+    /// Dedicated local control pipe. It is never enabled by a link or a saved setting.
+    pub agent_stdio: bool,
+    pub agent_hidden: bool,
     /// `--title <text>`: shown after the viewer's name and version
     /// and used to name the log, so parallel test windows can be told apart.
     pub title: Option<String>,
@@ -117,7 +120,10 @@ fn parse(args: impl Iterator<Item = String>) -> Cli {
     let mut cli = Cli::default();
     let mut args = args.peekable();
     while let Some(a) = args.next() {
-        if a == "-h" || a == "--help" {
+        if a == "--agent-stdio" || a == "--agent-stdio=hidden" {
+            cli.agent_stdio = true;
+            cli.agent_hidden = a.ends_with("=hidden");
+        } else if a == "-h" || a == "--help" {
             cli.help = true;
         } else if a == "-V" || a == "--version" {
             cli.version = true;
@@ -386,6 +392,17 @@ mod tests {
 
     fn args(list: &[&str]) -> Cli {
         parse(list.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn agent_stdio_is_explicit_and_never_parsed_after_a_link() {
+        let hidden = args(&["--agent-stdio=hidden"]);
+        assert!(hidden.agent_stdio && hidden.agent_hidden);
+        let visible = args(&["--agent-stdio"]);
+        assert!(visible.agent_stdio && !visible.agent_hidden);
+        assert!(!args(&["--url", "secondlife:///app/help", "--agent-stdio"]).agent_stdio);
+        assert!(!args(&["secondlife:///app/help", "--agent-stdio=hidden"]).agent_stdio);
+        assert!(!args(&[]).agent_stdio);
     }
 
     #[test]

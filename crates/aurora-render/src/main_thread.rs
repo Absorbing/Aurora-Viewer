@@ -2079,6 +2079,12 @@ impl Renderer {
         self.render_output(params, lists, None, Some(texture), &mut |_| {})
     }
 
+    /// A world-only frame omits the UI, but the next normal frame still needs
+    /// its font atlas and image updates. Preserve their order as for a skipped frame.
+    pub fn defer_ui_for_world_capture(&mut self, mut frame: crate::EguiFrame) {
+        self.held_textures.0.append(std::mem::take(&mut frame.textures_delta));
+    }
+
     /// Offline integration check of the complete world pass into an owned
     /// texture. Used only on a requested demo capture, not every frame.
     pub fn render_world_texture_capture(&mut self, params: FrameParams, lists: &DrawLists) -> RenderStats {

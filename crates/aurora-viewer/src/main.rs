@@ -245,7 +245,9 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     // on screen at once, while the renderer prepares (splash/)
-    splash::start();
+    if !cli::get().agent_hidden {
+        splash::start();
+    }
     aurora_i18n::select("default", cli::get().language.as_deref());
     crash::start();
     logging::init();

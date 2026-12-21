@@ -3119,6 +3119,9 @@ LUT_3D_SIZE {n}
             self.director.free = false;
         }
         // (the Director's window has the same switch, `director.free`)
+        if self.agent_camera_active() {
+            return;
+        }
         let want = ((self.panels.snapshot && self.snapshots.ui.free.on) || self.director.free) && self.in_world();
         if want && !flying {
             let mouselook = self.camera.mouselook();

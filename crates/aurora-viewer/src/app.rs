@@ -226,6 +226,7 @@ macro_rules! timed {
 }
 
 mod about;
+mod agent_cli;
 mod animation_explorer;
 mod ao;
 mod ao_preview;
@@ -614,6 +615,7 @@ fn login_portrait_is_full(width: u32, height: u32, target_w: u32, target_h: u32)
 }
 
 pub struct App {
+    agent_cli: Option<agent_cli::Session>,
     settings: Settings,
     disk_cache: crate::cache::DiskCache,
     skin: Skin,
@@ -2364,7 +2366,9 @@ impl App {
         let outside = crate::outside::Outside::new(&egui_ctx);
         // Restore window state before the theme and fonts: loading egui's
         // memory drops pending font definitions and the transient text scale.
-        if std::env::var_os("AURORA_CAPTURE").is_none() || std::env::var_os("AURORA_CAPTURE_LAYOUT").is_some() {
+        if !crate::cli::get().agent_stdio
+            && (std::env::var_os("AURORA_CAPTURE").is_none() || std::env::var_os("AURORA_CAPTURE_LAYOUT").is_some())
+        {
             ui::layout::load(&egui_ctx);
         }
         ui::colors::set(&settings.colors);
@@ -2437,6 +2441,7 @@ impl App {
         let update_demo = ui::update::UpdateDemo::from_env(&settings);
         let rlva_switch = crate::world::rlva::switch::Switch::new(settings.rlva_enabled);
         Ok(Box::new(App {
+            agent_cli: agent_cli::Session::start()?,
             area_search_ui: ui::area_search::AreaSearchUi::from_saved(&settings.area_search),
             settings,
             disk_cache,
@@ -8607,7 +8612,7 @@ impl App {
         if !self.net.wait_viewer_stats(Duration::from_secs(2)) {
             log::debug!("the last viewer statistics report was still being posted at exit");
         }
-        if self.capture.is_none() {
+        if self.capture.is_none() && self.agent_cli.is_none() {
             ui::layout::save(&self.egui_ctx);
         }
         // LLFavoritesOrderStorage::destroyClass: the favourites as they are
@@ -8675,7 +8680,7 @@ impl App {
         }
         self.exit_windows_hidden = true;
         if let Some(window) = self.current_window.upgrade() {
-            if forced_window_size().is_none() && window.fullscreen().is_none() {
+            if self.agent_cli.is_none() && forced_window_size().is_none() && window.fullscreen().is_none() {
                 self.settings.window_maximized = window.is_maximized();
                 // The last restored size and position already belong to a maximized window.
                 if !self.settings.window_maximized && !window.is_minimized().unwrap_or(false) {
@@ -8833,7 +8838,11 @@ impl App {
         let Some(t) = self.geom_changed else {
             return;
         };
-        if t.elapsed() < Duration::from_millis(300) || self.capture.is_some() || forced_window_size().is_some() {
+        if t.elapsed() < Duration::from_millis(300)
+            || self.capture.is_some()
+            || self.agent_cli.is_some()
+            || forced_window_size().is_some()
+        {
             return;
         }
         self.geom_changed = None;
@@ -8897,7 +8906,7 @@ impl App {
     /// full screen the system entered or left by itself (the macOS green
     /// button, a window manager's rule) is left alone.
     fn apply_fullscreen_setting(&mut self) {
-        if self.capture.is_some() || forced_window_size().is_some() {
+        if self.capture.is_some() || self.agent_cli.is_some() || forced_window_size().is_some() {
             return;
         }
         let Some(window) = self.gfx.as_ref().map(|g| g.window.clone()) else {
@@ -12296,15 +12305,15 @@ impl App {
             self.window_hidden.frame(event_loop, &g.window, wanted, in_front, locked);
         }
         self.sync_minimized_mute();
-        // a window behind gives its textures back (texture_budget::Background)
+        // A background window gives its textures back. An unattended camera still needs them.
         let minimized = self.gfx.as_ref().and_then(|g| g.window.is_minimized()).unwrap_or(false);
         let presenting = self.gfx.as_ref().is_some_and(|g| g.renderer.vr_engaged());
         let (focused, minimized) = effective_window_state(self.in_front(), minimized, presenting);
-        self.scene.textures.set_window_state(focused, minimized);
+        self.scene.textures.set_window_state(focused || self.agent_cli.is_some(), minimized);
         // (gaming mode gives the textures back too, app/gaming_mode.rs)
         self.scene.textures.set_stepped_back(self.gaming_mode_pauses());
         // (a demo or a timed run neither publishes nor reads, instances.rs)
-        let timed = self.capture.is_some() || self.frame_profile.enabled();
+        let timed = self.capture.is_some() || self.agent_cli.is_some() || self.frame_profile.enabled();
         // the busy card's switch, the same in every viewer (instances.rs)
         let switch = self.busy_pause.follow.frame(
             &mut self.settings.background_gpu_pause,
@@ -12569,6 +12578,15 @@ impl App {
         self.resolve_clicks();
         self.frame_profile.lap(Lap::Between);
         let now = Instant::now();
+        if self.agent_cli.is_some() && self.poll_agent_pipe() {
+            // As for an automated demo capture, leave shared settings alone.
+            if self.demo {
+                event_loop.exit();
+            } else {
+                self.shutdown(event_loop);
+            }
+            return;
+        }
         if let Some(action) = self.exit_prompt.finish(!self.in_world() || self.demo, now) {
             match action {
                 ui::exit::Action::Quit => {
@@ -13154,6 +13172,9 @@ impl App {
         self.update_move_input(typing, dt);
         self.game_control_cursor_visibility();
         self.hold_demo_sky_view();
+        if self.agent_cli.is_some() {
+            self.agent_camera();
+        }
         if self.vr_camera.is_some() {
             self.vr_locomotion(vr_body_yaw, dt);
         }
@@ -15770,7 +15791,7 @@ impl App {
         // the layers of tooltips and popups no longer shown, a capture's too
         self.layout_autosave.prune_layers(&ctx);
         // a capture leaves the user's layout as it is (as at exit)
-        if self.capture.is_none() {
+        if self.capture.is_none() && self.agent_cli.is_none() {
             self.layout_autosave.after_pass(&ctx, Instant::now());
         }
         // what the windows outside copy or open leaves with the viewer's
@@ -16328,6 +16349,7 @@ impl App {
         // is now: the lists were not built for a frame that began paused,
         // and the pause may end during it, the button pressed in the
         // interface or the textures' pause behind lifted while streaming)
+        let agent_capture = self.agent_cli.is_some() && self.agent_capture_begin(&mut gfx.renderer, fp.scene_paused);
         let lists = if self.in_world() && !fp.scene_paused {
             &self.scene.lists
         } else {
@@ -16349,12 +16371,17 @@ impl App {
                 textures.reduce_for_render(renderer, frame);
             }
         };
-        let stats = if self.demo && gfx.renderer.capture_request && std::env::var_os("AURORA_DEMO_RENDER_TEXTURE").is_some() {
+        let demo_texture = self.demo && gfx.renderer.capture_request && std::env::var_os("AURORA_DEMO_RENDER_TEXTURE").is_some();
+        let stats = if agent_capture || demo_texture {
+            gfx.renderer.defer_ui_for_world_capture(egui_frame);
             gfx.renderer.capture_world_with_texture_update(fp, lists, &mut reduce_textures)
         } else {
             gfx.renderer
                 .render_with_texture_update(fp, lists, Some(egui_frame), &mut reduce_textures)
         };
+        if agent_capture {
+            self.agent_capture_finish(&mut gfx.renderer);
+        }
         self.window_hidden.presented(stats.presented);
         self.photo_gpu_time(&stats);
         self.capture_360_drawn(&mut gfx.renderer);
@@ -16362,7 +16389,7 @@ impl App {
         self.last_render = stats;
         self.busy_pause_frame(gfx.renderer.vr_engaged());
         self.gaming_mode_frame(gfx.renderer.vr_engaged());
-        if stats.presented && !gfx.shown && !self.exit_windows_hidden {
+        if stats.presented && !gfx.shown && !self.exit_windows_hidden && !crate::cli::get().agent_hidden {
             gfx.shown = true;
             // On Windows, maximizing can show even a hidden window. Defer
             // it until its client area already contains a rendered image;
@@ -16418,7 +16445,7 @@ impl App {
         // its mode)
         self.screen_rate.poll(&gfx.window, Instant::now());
         let monitor_hz = self.screen_rate.hz();
-        let timed = self.capture.is_some() || self.frame_profile.enabled();
+        let timed = self.capture.is_some() || self.agent_cli.is_some() || self.frame_profile.enabled();
         let cap = frame_cap(
             &self.settings,
             self.in_front(),
@@ -25205,7 +25232,7 @@ impl ApplicationHandler for App {
             return;
         }
         // captures keep a fixed, predictable window
-        let capture = self.capture.is_some();
+        let capture = self.capture.is_some() || self.agent_cli.is_some();
         let (mut w, mut h) = (self.settings.window_width.max(800), self.settings.window_height.max(600));
         // (a forced size is placed like a capture's window: not where the
         // last session was, not maximized)
@@ -29782,6 +29809,7 @@ impl ApplicationHandler for App {
             self.frame(event_loop);
             if let Some(g) = &mut self.gfx
                 && !g.shown
+                && !crate::cli::get().agent_hidden
             {
                 let since = *g.unpresented.get_or_insert_with(Instant::now);
                 crate::window_show::still_unseen(&g.window, since);
