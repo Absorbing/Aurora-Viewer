@@ -3387,7 +3387,7 @@ impl App {
                 return;
             }
             if let NetCommand::UploadMesh { request, .. } = &cmd {
-                if let Some(upload) = self.imports.demo_mesh_request() {
+                if let Some(upload) = self.agent_demo_mesh(*request).or_else(|| self.imports.demo_mesh_request()) {
                     self.demo_asset_upload(*request, upload);
                 }
                 return;
@@ -4705,12 +4705,20 @@ impl App {
             return;
         }
         if let NetEvent::MeshQuoted { request, result } = ev {
-            self.imports.mesh_quoted(request, result);
+            if let Some(queue) = self.agent_imports(request) {
+                queue.mesh_quoted(request, result);
+            } else {
+                self.imports.mesh_quoted(request, result);
+            }
             return;
         }
         if let NetEvent::AssetUploaded { request, result } = ev {
             if !self.demo {
                 self.send(NetCommand::RequestBalance);
+            }
+            if self.agent_imports(request).is_some() {
+                self.agent_receipt(request, result);
+                return;
             }
             if self.photo_owns_upload(request) {
                 self.photo_uploaded(result);

@@ -878,6 +878,11 @@ pub fn inventory_rez(rez: &aurora_net::inventory::rez::RezInventory) -> ObjectUp
         | crate::ui::context::flags::OBJECT_COPY
         | crate::ui::context::flags::OBJECT_YOU_OWNER
         | if rez.selected { 1 << 1 } else { 0 };
+    // A full-permission upload can be positioned after it is rezzed.
+    use crate::world::inventory::actions;
+    if actions::agent_mask(&rez.item, DEMO_AGENT) & actions::MOVE != 0 {
+        o.update_flags |= crate::ui::context::flags::OBJECT_MOVE;
+    }
     o
 }
 

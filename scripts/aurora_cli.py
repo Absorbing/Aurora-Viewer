@@ -13,15 +13,14 @@ import sys
 import threading
 import time
 
+import aurora_creator as creator
+from aurora_creator import SessionError
+
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_VIEWER = ROOT / "target" / "debug" / ("aurora-viewer.exe" if os.name == "nt" else "aurora-viewer")
 PREFIX = b"AURORA/1 "
 MAX_REPLY = 96 * 1024 * 1024
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-
-
-class SessionError(Exception):
-    pass
 
 
 def check_view(eye, target):
@@ -44,6 +43,11 @@ def aligned(state, eye, target):
 def launch(args):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("AURORA_CAPTURE", "AURORA_DEMO", "AURORA_AGENT"))}
+    if args.assets is not None:
+        env["AURORA_AGENT_ROOT"] = str(args.assets)
+    if args.allow_edits:
+        env["AURORA_AGENT_EDIT"] = "1"
+        env["AURORA_AGENT_BUDGET"] = str(args.budget)
     env["AURORA_SPLASH"] = "0"
     env["AURORA_WINDOW_SIZE"] = f"{args.width},{args.height}"
     command = [str(args.viewer.resolve()), "--agent-stdio" if args.show else "--agent-stdio=hidden",
@@ -128,7 +132,8 @@ class Viewer:
             self.close()
             raise SessionError("Viewer pipe closed or invalid. Check the build and graphics device") from exc
         if not response["ok"]:
-            raise SessionError(response.get("error", "viewer_error"))
+            raise SessionError(response.get("error", "viewer_error"),
+                               **{k: v for k, v in response.items() if k not in ("ok", "error", "png")})
         if "demo" in response and response["demo"] is not self.args.demo:
             self.close()
             raise SessionError("Viewer session mode mismatch")
@@ -149,6 +154,8 @@ class Viewer:
         raise SessionError("World or requested camera did not become ready")
 
     def execute(self, operation, params):
+        if operation in creator.SCHEMAS:
+            return creator.execute(self, operation, params)
         if operation not in ("status", "camera", "capture", "reset"):
             raise SessionError("Unknown operation")
         if not isinstance(params, dict) or params.keys() - {"eye", "target"}:
@@ -210,6 +217,7 @@ TOOLS = [
     tool("camera", "Hold a camera eye and target in region-local XYZ metres, Z up.", True),
     tool("capture", "Return a PNG of the world without UI. Optionally supply both eye and target in region metres.", True),
     tool("reset", "Release the held camera and return to the avatar camera."),
+    *creator.TOOLS,
 ]
 
 
@@ -230,7 +238,7 @@ def rpc(viewer, message):
     if method == "initialize":
         version = params.get("protocolVersion")
         result = {"protocolVersion": version if version in VERSIONS else VERSIONS[0],
-                  "capabilities": {"tools": {}}, "serverInfo": {"name": "aurora-cli", "version": "0.1.0"}}
+                  "capabilities": {"tools": {}}, "serverInfo": {"name": "aurora-cli", "version": "0.2.0"}}
     elif method == "ping":
         result = {}
     elif method == "tools/list":
@@ -247,7 +255,7 @@ def rpc(viewer, message):
                 content.append({"type": "image", "mimeType": "image/png", "data": png})
             result = {"content": content}
         except SessionError as exc:
-            result = {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
+            result = {"isError": True, "content": [{"type": "text", "text": json.dumps(exc.result())}]}
     else:
         return failure(-32601, "Method not found")
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
@@ -278,12 +286,16 @@ def arguments(argv):
     parser.add_argument("--fps", type=int, default=30)
     sub = parser.add_subparsers(dest="operation", required=True)
     sub.add_parser("status", help="Return the first viewer status")
-    sub.add_parser("mcp", help="Serve tools on stdio and reuse the viewer until EOF")
+    server = sub.add_parser("mcp", help="Serve tools on stdio and reuse the viewer until EOF")
+    server.add_argument("--allow-edits", action="store_true", help="Permit mutations in this session")
+    server.add_argument("--budget", type=int, default=0, help="Cumulative L$ limit for this session")
+    creator.add_commands(parser, sub)
     shot = sub.add_parser("capture", help="Wait for the world and write one PNG")
     shot.add_argument("--eye", nargs=3, type=float, metavar=("X", "Y", "Z"))
     shot.add_argument("--target", nargs=3, type=float, metavar=("X", "Y", "Z"))
     shot.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
+    creator.configure(args, parser)
     if not (1 <= args.timeout <= 1800 and 1 <= args.fps <= 120):
         parser.error("Use a timeout of 1 to 1800 seconds and 1 to 120 fps")
     if not (800 <= args.width <= 4096 and 560 <= args.height <= 4096):
@@ -300,23 +312,28 @@ def main(argv=None):
         if args.operation == "mcp":
             serve(viewer)
             return 0
-        params = {}
-        if args.operation == "capture":
-            if args.output.suffix.lower() != ".png" or args.output.exists():
-                raise SessionError("Choose a new .png output file")
-            if args.eye is not None or args.target is not None:
-                params = {"eye": args.eye, "target": args.target}
-        response = viewer.execute(args.operation, params)
-        if args.operation == "capture":
+        output_path = getattr(args, "output", None)
+        if output_path and (output_path.suffix.lower() != ".png" or output_path.exists()
+                            or not output_path.parent.is_dir()):
+            raise SessionError("Choose a new .png output file")
+        params = creator.parameters(args) if args.operation in creator.SCHEMAS else {}
+        if args.operation == "capture" and (args.eye is not None or args.target is not None):
+            params = {"eye": args.eye, "target": args.target}
+        response = creator.deploy(viewer) if args.operation == "deploy" else viewer.execute(args.operation, params)
+        if output_path:
             png = check_png(response)
             del response["png"]
-            with args.output.open("xb") as output:
-                output.write(png)
-            response["output"] = str(args.output.resolve())
+            try:
+                with output_path.open("xb") as output:
+                    output.write(png)
+            except OSError as exc:
+                raise SessionError(str(exc), progress=response) from exc
+            response["output"] = str(output_path.resolve())
         print(json.dumps(response))
         return 0
     except (SessionError, OSError) as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+        error = exc.result() if isinstance(exc, SessionError) else {"ok": False, "error": str(exc)}
+        print(json.dumps(error), file=sys.stderr)
         return 1
     finally:
         viewer.close()

@@ -51,7 +51,7 @@ impl App {
     }
 
     /// The upload prices: the grid's, or the demo server's.
-    fn import_prices(&self) -> Prices {
+    pub(super) fn import_prices(&self) -> Prices {
         let prices = if self.demo {
             self.imports.demo_prices()
         } else {

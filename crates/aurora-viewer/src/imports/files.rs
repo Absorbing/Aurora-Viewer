@@ -90,6 +90,7 @@ fn note_read(path: &Path) {
 }
 
 pub(super) fn read(path: &Path) -> Result<Vec<u8>, AssetError> {
+    super::agent::check_source(path)?;
     if path.extension().is_some_and(|e| {
         ["png", "jpg", "jpeg", "bmp", "tga", "j2c", "j2k", "jp2"]
             .iter()
@@ -162,6 +163,7 @@ fn read_mesh(path: &Path) -> Result<Vec<u8>, AssetError> {
 }
 
 fn read_document(path: &Path, external: bool) -> Result<Vec<u8>, AssetError> {
+    super::agent::check_source(path)?;
     note_read(path);
     let mut file = File::open(path).map_err(|_| AssetError::invalid("file cannot be opened"))?;
     let size = file

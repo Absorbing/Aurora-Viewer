@@ -2,6 +2,8 @@
 //! One request in flight. Only the event thread touches the world or renderer.
 //! No listener, credential handling, arbitrary paths or deserialised network commands.
 
+mod creator;
+
 use super::{App, Renderer, Screen, Vec3};
 use base64::Engine as _;
 use image::ImageEncoder as _;
@@ -14,6 +16,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
+    Creator { action: Box<creator::Action> },
     Status,
     Camera { eye: [f32; 3], target: [f32; 3] },
     Reset,
@@ -68,6 +71,9 @@ pub(super) struct Session {
     input: Receiver<Request>,
     view: Option<(Vec3, Vec3)>,
     capture: Option<Pending>,
+    creator: Option<Box<creator::Job>>,
+    budget: i32,
+    edits: bool,
 }
 
 impl Session {
@@ -109,6 +115,13 @@ impl Session {
             input,
             view: None,
             capture: None,
+            creator: None,
+            edits: std::env::var("AURORA_AGENT_EDIT").as_deref() == Ok("1"),
+            budget: std::env::var("AURORA_AGENT_BUDGET")
+                .ok()
+                .and_then(|n| n.parse::<i32>().ok())
+                .unwrap_or(0)
+                .max(0),
         }))
     }
 }
@@ -140,6 +153,8 @@ impl App {
         let mut state = json!({
             "ok": true, "demo": self.demo, "hidden": crate::cli::get().agent_hidden,
             "ready": ready, "restricted": blocked, "frame": self.frame_count,
+            "edits": self.agent_cli.as_ref().is_some_and(|s| s.edits),
+            "remaining": self.agent_cli.as_ref().map_or(0, |s| s.budget),
             "screen": match self.screen {
                 Screen::Login => "login",
                 Screen::Loading { .. } => "loading",
@@ -147,6 +162,11 @@ impl App {
             },
         });
         if ready && !blocked {
+            let limits = self.world.prim_limits();
+            state["prim_size"] = json!([limits.min, limits.max]);
+            if let Some(region) = self.world.main() {
+                state["region_size"] = json!([region.heightmap.size_x, region.heightmap.size_y]);
+            }
             state["eye"] = json!(self.camera.position.to_array());
             state["forward"] = json!(self.camera.forward().to_array());
             state["pending_textures"] = json!(self.scene.textures.pending_in_view());
@@ -157,6 +177,9 @@ impl App {
 
     /// Poll once per frame. EOF from the owner goes through the normal logout path.
     pub(super) fn poll_agent_pipe(&mut self) -> bool {
+        if self.tick_creator() {
+            return false;
+        }
         let Some(session) = &self.agent_cli else { return false };
         let Request { command, reply } = match session.input.try_recv() {
             Err(TryRecvError::Disconnected) => return true,
@@ -167,6 +190,10 @@ impl App {
             Command::Status => self.agent_status(),
             _ if !self.agent_ready() => error("world_not_ready"),
             _ if self.agent_blocked() => error("view_restricted"),
+            Command::Creator { action } => {
+                self.begin_creator(*action, reply);
+                return false;
+            }
             Command::Camera { eye, target } => {
                 let view = (Vec3::from_array(eye), Vec3::from_array(target));
                 if valid_view(view.0, view.1) {
@@ -305,6 +332,18 @@ mod tests {
         assert!(serde_json::from_str::<Command>(r#"{"op":"delete"}"#).is_err());
         assert!(serde_json::from_str::<Command>(r#"{"op":"camera","eye":[1,2],"target":[1,2,3]}"#).is_err());
         assert!(serde_json::from_str::<Command>(r#"{"op":"camera","eye":[1,2,3],"target":[4,5,6]}"#).is_ok());
+    }
+
+    #[test]
+    fn strict_creator_requests() {
+        let spec = json!({"kind":"mesh","path":"body.dae","medium":"mid.dae","physics":"hull.dae"});
+        let decode = |action: Value| serde_json::from_value::<Command>(json!({"op":"creator","action":action}));
+        assert!(decode(json!({"type":"upload","spec":spec})).is_ok());
+        assert!(decode(json!({"type":"upload","spec":spec,"max_cost":0})).is_ok());
+        assert!(decode(json!({"type":"upload","spec":spec,"max_cost":true})).is_err());
+        assert!(decode(json!({"type":"upload","spec":spec,"force":true})).is_err());
+        assert!(decode(json!({"type":"inspect","object":"not-a-uuid"})).is_err());
+        assert!(decode(json!({"type":"link","objects":["00000000-0000-4000-8000-000000000001"]})).is_ok());
     }
 
     #[test]

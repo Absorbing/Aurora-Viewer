@@ -18,6 +18,7 @@
 //! Pure codecs live in aurora-assets; filesystem work and conversion are
 //! scheduled on the scene's low-priority workers, never the frame thread.
 
+pub(crate) mod agent;
 pub mod animation;
 pub mod animation_model;
 mod attachments;

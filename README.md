@@ -1321,7 +1321,7 @@ exe before publishing; the local build also writes it to `version.txt`.
 
 ### Agent CLI on this branch
 
-This fork adds local camera control, screen status and world-only PNG captures. The Rust viewer owns the session. A Python 3.10+ standard library client provides one-shot commands and an MCP server over stdio. An unmodified Aurora binary cannot answer those commands.
+This fork adds local camera control, screen status, asset imports, object editing and world-only PNG captures. The Rust viewer owns the session. A Python 3.10+ standard library client provides one-shot commands and an MCP server over stdio. An unmodified Aurora binary cannot answer those commands.
 
 Build on a machine with the [usual viewer prerequisites](#build). Run from the repository root.
 
@@ -1337,8 +1337,70 @@ The client looks for the development binary under `target/debug`. Pass `--viewer
 - **Display**. Hidden by default. Aurora still creates a native window and graphics surface. It needs a desktop session or a suitable virtual display with supported graphics. Use `--show` for interactive prompts. The snapshot uses the offscreen world pass and omits viewer overlays. `--width` and `--height` request logical window units. The returned width and height are the actual image pixels.
 - **Session**. Select `--demo` for the offline world. A human operator can instead supply `--grid aditi --login FIRST LAST` for an existing Aurora account. Use `--grid agni` for the main grid. Aurora handles saved login and MFA. Never pass a password. A required interactive prompt will time out in hidden mode. A live session uses the normal viewer profile and is subject to grid rules, including [scripted agent identification](https://wiki.secondlife.com/wiki/Linden_Lab_Official:Scripted_Agent_Policy). No grid connection is required for tests.
 - **Camera**. Eye and target are region-local XYZ coordinates in metres with Z up. Supply both or neither. Capture waits for the world, a fresh texture demand pass, settled visible textures, geometry and graphics settings. After 45 seconds of waiting for those checks the viewer returns `scene_timeout`. A successful capture cannot guarantee that a simulator has already sent every object. The controller defaults to 120 seconds per operation including startup. A pipe timeout retires the session to prevent a late reply being used for another request.
-- **MCP**. Set the command to `python` and arguments to `["/absolute/path/to/scripts/aurora_cli.py", "--demo", "mcp"]`. Tools are `aurora_status`, `aurora_camera` (eye and target arrays), `aurora_capture` (optional eye and target) and `aurora_reset`. The first tool starts one viewer. Images return as PNG content directly to the caller. Closing stdin ends the session. No network listener is opened by the controller. The viewer still needs its normal network access for live use.
-- **Scope**. This first increment has no mesh uploads, object edits or spending commands. No tool accepts a password or a file destination. Only the one-shot CLI writes PNGs.
+- **MCP**. Set the command to `python` and arguments to `["/absolute/path/to/scripts/aurora_cli.py", "--demo", "mcp"]`. Camera and status tools are `aurora_status`, `aurora_camera` (eye and target arrays), `aurora_capture` (optional eye and target) and `aurora_reset`. The first tool starts one viewer. Images return as PNG content directly to the caller. Closing stdin ends the session. No network listener is opened by the controller. The viewer still needs its normal network access for live use.
+- **Scope**. The creator commands below are a subset of the viewer UI. Only the one-shot CLI writes PNGs.
+
+#### Asset and object commands
+
+Run these examples in the offline demo. Replace capitalised UUID placeholders with the identifiers returned by the viewer. Independent demo runs start with fresh inventory. Use MCP or a manifest to keep everything in one session.
+
+```sh
+python scripts/aurora_cli.py --demo --assets ./kit upload mesh body.dae --medium body_M.dae --low body_L.dae --lowest body_LL.dae --physics hull.dae
+python scripts/aurora_cli.py --demo --assets ./kit upload texture paint.png --name Paint --max-cost 10
+python scripts/aurora_cli.py --demo --assets ./kit upload material steel.gltf --material-index 0 --max-cost 40
+python scripts/aurora_cli.py --demo rez INVENTORY_ITEM --position 140 130 33
+python scripts/aurora_cli.py --demo inspect OBJECT
+python scripts/aurora_cli.py --demo transform OBJECT --position 140 130 33 --rotation 0 0 0 1 --scale 2 1 1
+python scripts/aurora_cli.py --demo apply texture OBJECT 0 TEXTURE_ITEM
+python scripts/aurora_cli.py --demo apply material OBJECT 1 MATERIAL_ITEM
+python scripts/aurora_cli.py --demo link ROOT_OBJECT CHILD_OBJECT
+```
+
+**Omit `--max-cost` to quote an upload or a deployment.** Passing a non-negative whole number authorizes execution up to that many L$. Zero allows free operations. Mesh quotes can contact the simulator and return land impact and weight details when available. The viewer checks its own per-session budget before each paid step and reserves the requested fee even if a receipt is lost. Compare `spent` (confirmed fees), `reserved` and `remaining`. A quote has no upload receipt. A completed upload returns `item` (the inventory UUID) and `items` (all receipts, including uploaded PBR maps). Separate imports can pay for the same map twice.
+
+- Supply relative paths under `--assets`, including referenced files. The standalone upload defaults to the working directory. Mesh accepts DAE, glTF and GLB. Supply companion files explicitly. Aurora generates missing visual LODs according to its settings. Use `--scale` for the mesh import factor and `--textures` to include mesh textures. Material accepts glTF or GLB with referenced maps. Select a zero-based material index for documents with multiple materials. Texture accepts Aurora's usual import formats, including PNG, JPEG and TGA.
+- `rez` takes a copyable object inventory item and a region-local ray target. It expects one new selected root. `inspect` returns its UUID, currently loaded members, region transform and face count when known. Apply uses a **prim UUID**, a zero-based face and a texture or PBR **inventory item UUID**. Items requiring a contents transfer are refused. Setting a PBR asset resets that face's PBR override. A legacy texture can be hidden by an existing PBR material.
+- Edits require owned world objects in the current region, normal selection rights and applicable permissions. Position and prim size use metres. Rotation is a quaternion in XYZW order. Moving the root moves its linkset. Size applies to the selected prim. Link takes distinct roots with the intended root first. Rez and link wait for world updates. Transform and apply report submission and an immediate local preview. Verify persistent state separately. The demo simulates inventory receipts and rezzes placeholder cubes. It cannot validate an uploaded mesh's actual in-world appearance.
+
+#### Deploy a manifest
+
+Save the following example as `kit/build.json` next to your own assets. The manifest directory is the default asset root. An `@name` resolves to the inventory item returned by a matching asset entry. An existing inventory UUID can replace that reference. Each object gets a fresh copy. Link groups use the object names without an `@`, root first. Omit any sections you do not need.
+
+```json
+{
+  "assets": [
+    {"id": "frame", "kind": "mesh", "path": "frame.dae", "medium": "frame_M.dae", "physics": "hull.dae"},
+    {"id": "wheel", "kind": "mesh", "path": "wheel.dae"},
+    {"id": "paint", "kind": "texture", "path": "paint.png"},
+    {"id": "steel", "kind": "material", "path": "steel.gltf", "material_index": 0}
+  ],
+  "objects": [
+    {"id": "body", "item": "@frame", "position": [140, 130, 33], "rotation": [0, 0, 0, 1],
+     "faces": [{"kind": "texture", "face": 0, "item": "@paint"}]},
+    {"id": "front", "item": "@wheel", "position": [141, 130, 33],
+     "faces": [{"kind": "material", "face": 0, "item": "@steel"}]}
+  ],
+  "links": [["body", "front"]],
+  "camera": {"eye": [137, 126, 35], "target": [140, 130, 33]}
+}
+```
+
+```sh
+python scripts/aurora_cli.py --demo deploy kit/build.json
+python scripts/aurora_cli.py --demo deploy kit/build.json --max-cost 100 --output build.png
+```
+
+The first command validates the plan and quotes the assets. The second repeats those checks, obtains fresh quotes, caps each upload at its estimate, rezzes and positions the parts, applies faces, links and captures a PNG with the manifest camera. No rollback or automatic retry is performed. The fee limit cannot prevent failures after payment, such as a parcel refusing rez or an unavailable face. On error inspect the JSON on stderr for `progress` and `failed`. Check inventory and the world before rerunning. A repeated deployment can create more items and incur more charges.
+
+#### MCP creator access
+
+```sh
+python scripts/aurora_cli.py --demo --assets ./kit mcp --allow-edits --budget 100
+```
+
+The server also offers `aurora_inspect`, `aurora_upload`, `aurora_rez`, `aurora_transform`, `aurora_apply` and `aurora_link`. Read the input schemas with `tools/list`. MCP file reads require an explicit asset directory. Use a dedicated folder containing only files the agent may import. The default server permits inspection and quotes. To authorize changes, pass `--allow-edits`. Paid uploads additionally require a session `--budget` and a tool-call `max_cost`. For example, `{"kind":"mesh","path":"frame.dae","physics":"hull.dae"}` quotes a mesh. Add `"max_cost":50` to authorize that upload. Use the returned item with `aurora_rez`, then the observed root with `aurora_inspect`. Use `aurora_capture` for the PNG. The server accepts no output file paths.
+
+Run `python scripts/test_aurora_cli.py --smoke-creator` after building to exercise offline texture, material and mesh receipts, two rezzes, transforms, face edits, linking, PNG readback and the cumulative budget check.
 
 Run the controller tests with `python scripts/test_aurora_cli.py`. They use a simulated child process. After building, run `python scripts/test_aurora_cli.py --smoke` to request two different views of the offline plaza, verify the responses, reset the camera and check for a clean exit. To inspect a capture visually use the commands above. Add `--verbose` before the subcommand for local viewer diagnostics, which may include private session information.
 
