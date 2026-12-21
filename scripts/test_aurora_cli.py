@@ -1,9 +1,11 @@
 """Offline controller tests. Run with python scripts/test_aurora_cli.py."""
 
+import argparse
 import base64
 import contextlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -23,6 +25,9 @@ VIEW = {"eye": [1, 2, 3], "target": [2, 2, 3]}
 def simulate():
     frame = 0
     eye = [4, 4, 4]
+    forward = [1, 0, 0]
+    linked = []
+    remaining = 31
     print("viewer diagnostic", flush=True)
     for line in sys.stdin:
         request = json.loads(line)
@@ -34,10 +39,13 @@ def simulate():
             time.sleep(1.2)
         if request["op"] == "camera" and mode != "stuck":
             eye = request["eye"]
+            if mode == "creator":
+                target = request["target"]
+                forward = [(b - a) / math.dist(eye, target) for a, b in zip(eye, target)]
         if request["op"] == "reset":
             eye = [4, 4, 4]
         state = {"ok": True, "ready": frame > 1, "frame": frame, "eye": eye,
-                 "forward": [1, 0, 0], "screen": "world" if frame > 1 else "loading",
+                 "forward": forward, "screen": "world" if frame > 1 else "loading",
                  "demo": mode != "wrong_mode", "restricted": mode == "blocked",
                  "region_size": [256, 256], "prim_size": [0.01, 64.0]}
         if request["op"] == "creator":
@@ -45,18 +53,24 @@ def simulate():
             ident = f"00000000-0000-4000-8000-{frame:012d}"
             if action["type"] == "upload":
                 price = {"texture": 10, "material": 20, "mesh": 11}[action["spec"]["kind"]]
+                if mode == "creator" and action["spec"]["kind"] == "material":
+                    price = 10
                 if action["max_cost"] is None:
                     state.update(quote=True, cost=price)
-                elif action["max_cost"] < price:
+                elif action["max_cost"] < price or mode == "creator" and remaining < price:
                     state.update(ok=False, error="budget_exceeded", cost=price)
                 elif mode == "partial" and price == 20:
                     state.update(ok=False, error="upload_failed", spent=10, items=[ident])
                 else:
+                    remaining -= price
                     state.update(item=ident, spent=price, cost=price)
             elif action["type"] == "rez":
                 state.update(object=ident)
             elif action["type"] == "link":
-                state.update(root=action["objects"][0], linked=action["objects"])
+                linked = action["objects"]
+                state.update(root=linked[0], linked=linked)
+            elif action["type"] == "inspect":
+                state.update(members=linked, remaining=remaining)
             else:
                 state.update(action=action)
         if request["op"] == "capture":
@@ -272,6 +286,19 @@ class Offline(unittest.TestCase):
         self.assertEqual(len(receipt["failed"]["items"]), 1)
         self.assertEqual(receipt["progress"]["objects"], {})
 
+    def test_creator_smoke_harness_saves_once(self):
+        self.fixture("creator")
+        with tempfile.TemporaryDirectory() as folder:
+            dest = Path(folder) / "build.png"
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                creator_smoke(["--save-png", str(dest), "--timeout", "5"])
+            report = json.loads(output.getvalue())
+            self.assertEqual(report["spent"], 31)
+            self.assertEqual(dest.read_bytes(), base64.b64decode(PNG))
+            self.assertEqual(report["output"], str(dest.resolve()))
+            with self.assertRaises(cli.SessionError):
+                creator_smoke(["--save-png", str(dest)])
+
     def test_single_commands(self):
         ident = "00000000-0000-4000-8000-000000000001"
         item = "00000000-0000-4000-8000-000000000002"
@@ -287,6 +314,12 @@ class Offline(unittest.TestCase):
 
 def creator_smoke(argv):
     """Use the actual offline viewer, its native imports, build simulator and renderer."""
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--save-png", type=Path)
+    options, argv = parser.parse_known_args(argv)
+    dest = options.save_png
+    if dest and (dest.suffix.lower() != ".png" or dest.exists() or not dest.parent.is_dir()):
+        raise cli.SessionError("Choose a new .png file in an existing directory")
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         # Use the same COLLADA sources as the native import tests.
@@ -322,7 +355,7 @@ def creator_smoke(argv):
         viewer = cli.Viewer(args)
         try:
             report = cli.creator.deploy(viewer)
-            cli.check_png(report)
+            png = cli.check_png(report)
             del report["png"]
             state = viewer.execute("inspect", {"object": report["objects"]["a"]["object"]})
             if (not state["demo"] or state["remaining"] != 0 or report["spent"] != 31
@@ -335,9 +368,16 @@ def creator_smoke(argv):
                     raise
             else:
                 raise cli.SessionError("Session limit not enforced")
-            print(json.dumps(report))
+            child = viewer.child
         finally:
             viewer.close()
+        if child.returncode != 0:
+            raise cli.SessionError("Creator demo did not exit cleanly")
+        if dest:
+            with dest.open("xb") as stream:
+                stream.write(png)
+            report["output"] = str(dest.resolve())
+        print(json.dumps(report))
 
 
 def smoke(argv):
