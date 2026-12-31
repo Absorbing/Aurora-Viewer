@@ -493,6 +493,10 @@ fn session(ui: &mut Ui, p: &Palette, s: &mut Panel) {
             if !s.root.trim().is_empty() {
                 caption(ui, p, tr!("mcp-folder-access"));
             }
+            if s.journal.can_remember() {
+                ui.checkbox(&mut s.journal.remember, tr!("mcp-remember"));
+                caption(ui, p, tr!("mcp-output-policy"));
+            }
             ui.add_space(6.);
             ui.horizontal(|ui| {
                 let size = vec2((ui.available_width() - ui.spacing().item_spacing.x) * 0.5, 32.);
@@ -500,6 +504,7 @@ fn session(ui: &mut Ui, p: &Palette, s: &mut Panel) {
                     s.pairing = None;
                 }
                 if widgets::primary_button_sized(ui, p, tr!("mcp-allow").as_ref(), size).clicked() {
+                    s.journal.approve(id);
                     s.clients.push(id);
                     s.pairing = None;
                 }
@@ -521,6 +526,18 @@ fn session(ui: &mut Ui, p: &Palette, s: &mut Panel) {
     if !online {
         caption(ui, p, tr!("mcp-summary"));
         caption(ui, p, tr!("mcp-act-notice"));
+    }
+    if s.journal.has_keys() {
+        if online {
+            if ui.button(tr!("mcp-pause")).clicked() {
+                s.pause = true;
+            }
+        } else if ui.button(tr!("mcp-forget")).clicked() {
+            s.journal.revoke();
+        }
+    }
+    if s.journal.failed {
+        ui.colored_label(p.rose, tr!("mcp-trust-failed"));
     }
     ui.add_space(6.);
     card(p).show(ui, |ui| {
@@ -548,6 +565,12 @@ fn session(ui: &mut Ui, p: &Palette, s: &mut Panel) {
         } else {
             caption(ui, p, tr!("mcp-limit"));
         }
+        widgets::divider(ui, p);
+        ui.horizontal(|ui| {
+            ui.label(tr!("mcp-background"));
+            ui.add(egui::DragValue::new(&mut s.fps_target).range(0..=120).suffix(" FPS"));
+        });
+        caption(ui, p, tr!("mcp-background-note"));
         widgets::divider(ui, p);
         ui.strong(tr!("mcp-assets"));
         if online {
@@ -615,6 +638,9 @@ impl App {
         }
         let agent = self.world.agent_id;
         let account = (!self.demo && !agent.is_nil()).then_some(agent);
+        if let Some(account) = account {
+            self.mcp.journal.open(account, self.world.inventory.root);
+        }
         self.mcp.restore_folder(account, &self.settings.mcp_import_folders);
         let ready = self.mcp_ready();
         let restricted = !ready || self.world.rlva.has("showinv");
@@ -638,7 +664,10 @@ impl App {
                 self.mcp_cancel()
             }
         }
-        if stop {
+        if stop || std::mem::take(&mut self.mcp.pause) {
+            if stop {
+                self.mcp.journal.revoke();
+            }
             self.mcp_stop()
         }
     }

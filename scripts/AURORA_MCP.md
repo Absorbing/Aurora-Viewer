@@ -42,15 +42,18 @@ changing the configuration.
    companion (default 48762). Enter an absolute path to a dedicated local
    asset folder. Aurora remembers the path for this avatar on this PC.
    Clear the field to forget it and disable file imports. Restarting the
-   viewer still requires starting MCP and approving clients.
+   viewer still requires starting MCP manually.
 2. Set the maximum L$ for all clients combined. Zero allows quotes and
    operations that cost nothing. Click **Start MCP**.
 3. Ask the client to call `aurora_connect`. Compare the eight characters
    in its response with the code in the panel. Approve only a matching
-   request you initiated. Each new companion process needs fresh approval.
+   request you initiated. Optionally tick **Remember this client on this
+   computer** before approving. Otherwise each process needs approval.
    Then call `aurora_status`. Check the demo flag, position and budget.
 4. Leave the panel open to see calls, or close it and carry on working.
-   **Stop and revoke** disconnects all clients and stops further steps.
+   **Stop and keep trusted clients** leaves the saved approvals available
+   next time. **Stop and revoke** disconnects all clients, clears trust and
+   removes the saved object output. You can also forget clients offline.
    An operation already sent to the simulator can complete and incur fees.
    Logging out ends the session. Changing region interrupts the current job.
 
@@ -60,6 +63,27 @@ tools. It does not limit what scripts do once running. Pair only trusted
 clients. Scripts may continue after disconnect. Review prompts from
 Second Life yourself. Keep the chosen folder free of private files.
 Only local loopback connections are supported. Do not forward this port.
+
+The companion keeps a random credential per MCP client name under
+`%LOCALAPPDATA%/Aurora/MCP/clients` on Windows or
+`~/.local/share/Aurora/MCP/clients` elsewhere. Keep these files private.
+Separate profiles that advertise the same name can set different
+`AURORA_MCP_CLIENT` environment values. Names select local credentials.
+The viewer requires the matching key and stores only its digest. A new
+process still gets a separate live session. Clients without an identity
+or writable credential storage use ordinary one-time pairing.
+
+Remembered access and up to 1,000 received object messages are saved in
+the avatar's local `mcp-local` folder, scoped to the inventory root.
+Only remembered clients can read previous sessions. Text is stored locally
+in plain JSON. A crash can lose recent messages before the next write.
+No messages are collected while MCP is off. The budget starts at zero
+after viewer restart. Set a new budget before starting a paid session.
+
+**Background target** defaults to 30 FPS while a client is paired. Zero
+uses the normal background limit. This raises the background cap on a
+visible window. Hardware, the overall frame limit, power saving, gaming
+mode and minimising can still reduce the actual rate.
 
 The Activity tab shows each running operation and the last 100 completed
 operations. Expand Details for object IDs, link names and individual costs
@@ -130,6 +154,39 @@ on subsequent calls and removes the directory at normal shutdown.
 An interrupted process can leave files for the OS to clean up. If saving
 fails, `screenshot_file_error` accompanies the inline image.
 
+### Timed captures and viewer health
+
+Use `aurora_burst` for fireworks or moving parts. Send the request a few
+seconds before the event. For example, use the following arguments for
+eight frames at 300 ms intervals starting at 20:00:00 on the viewer PC.
+
+```json
+{
+  "count": 8,
+  "interval_ms": 300,
+  "start_at": "20:00:00",
+  "view": {"eye": [120, 105, 30], "target": [120, 140, 55], "width": 960, "height": 540}
+}
+```
+
+Omit the start time to start after a 1.5 second camera warmup. For a
+timed event, request the burst at least two seconds early so the viewer
+can prepare its renderer before the first shot. Use an ISO 8601 date and
+time with offset or Unix `start_ms` to avoid local time ambiguity. Start
+within 80 seconds and schedule the last frame within 85 seconds. The
+viewer accepts 2 to 16 frames at 50 to 5,000 ms intervals and up to
+8,388,608 pixels across the sequence. It keeps one job open during the
+burst. Reserve time for the viewer to load detail when changing LOD.
+
+Each frame has its requested `scheduled_ms`, actual render submission
+`timestamp_ms`, `late_ms`, image index and temporary file path.
+Timing depends on the render loop. Check individual frame errors and
+timestamps when the viewer falls behind. Each photo includes `health`
+with `fps`, `particles_drawn`, `particle_limit`, `lod_factor`, `in_front`,
+`focused`, `occluded` and `background_fps_target`. Particle counts
+describe the shared scene. Ordinary calls return this information under
+`screenshot`. Standalone screenshots return it at the top level.
+
 ## Interactive builds
 
 Use **MCP control > Builds** to follow work that changes as the client
@@ -177,7 +234,7 @@ panel lets the work continue.
 | --- | --- |
 | `aurora_inventory` | Search the loaded inventory by optional `query` and `kind`. Use `object` for a rezzable mesh object. Pages contain up to 50 items. Increment `offset` by 50. |
 | `aurora_nearby` | List modifiable root objects and editable attachments with `radius` in metres and optional `offset`. Requests missing properties. Check `names_complete` after a partial response. |
-| `aurora_inspect` | Pass an `object` UUID for linkset membership, transform, face count and edit lock. Each entry in `links` has a link number, prim UUID and name. A name can remain null when a prim is being edited or the simulator did not answer. Worn positions use attachment editing coordinates. |
+| `aurora_inspect` | Each link includes its UUID, refreshed name, link number, position, rotation, scale, space and next-owner rights. Check `names_fresh` and `names_complete` before relying on names. Worn positions use attachment editing coordinates. |
 | `aurora_quote` | Pass a `spec` as below. For meshes the response includes land impact and weights when the simulator supplies them. |
 | `aurora_upload` | Pass the same `spec` plus `max_cost` in L$. The price is checked again. Use the returned inventory `item`. Map uploads may precede a material. |
 | `aurora_rez` | Pass a copyable inventory `item` and region `position` in metres. The reply is a candidate from new selected roots. Verify it before editing. Avoid simultaneous manual rezzing. |
@@ -185,7 +242,14 @@ panel lets the work continue.
 | `aurora_transform` | Pass `object` and any of `position`, `scale` (metres) and `rotation` (quaternion in x, y, z, w order). |
 | `aurora_link` | Pass distinct root UUIDs as `objects`. The first is the desired root. Wait for the link to be observed. |
 | `aurora_contents` | List up to 50 task inventory items for an `object`, with optional `offset`. |
-| `aurora_script` | Pass `object`, a unique `name` and LSL `source`. Creates a stopped task item, compiles for Mono, requests running and checks running status. To correct a compile error, reuse its `item`, object and name. |
+| `aurora_script` | Pass `object`, a unique `name` and either inline LSL `source` or a UTF-8 `path` relative to the selected import folder. Compiles for Mono and checks running status. Reuse the exact task `item` and name for updates. |
+| `aurora_put_content` | Copy a copyable texture, object or notecard `item` from inventory into a prim `object`. Check the returned task ID. Existing names and moves of no-copy items are refused. |
+| `aurora_read_notecard` | Pass the prim `object` and task `item` to read the saved text. |
+| `aurora_write_notecard` | Pass `object`, `name` and `text` to create. To replace, also supply the task `item` UUID and exact name. Refuses to discard embedded inventory. |
+| `aurora_get_next_owner` | Use `object` for a prim, `item` for personal inventory, or both for a task item. |
+| `aurora_set_next_owner` | Same target plus all three booleans `copy`, `modify`, `transfer`. At least copy or transfer must be enabled. Cannot grant unavailable rights. |
+| `aurora_rename_object` | Pass the prim `object` and new `name`. Checks a new properties reply. |
+| `aurora_take_copy` | Pass a world root `object` and optional writable `folder`. Defaults to Objects. Verify `candidate_item` in inventory. No original object is taken. |
 | `aurora_script_errors` | Pass `object` for up to 25 recent script debug lines from that prim since MCP started. The viewer only receives these for your own objects. This excludes owner-say and private conversations. |
 | `aurora_screenshot` | Pass `eye` and `target` in region coordinates. Optional `width`, `height`, `fov_degrees`, `midday` and `lod_factor`. Returns a PNG, normally 1280 by 720. Each dimension must be 64 to 2560, at most 3,686,400 pixels total. Close Second camera and leave mouselook first. Only the loaded world can be drawn. |
 
@@ -195,6 +259,29 @@ camera keeps its own lighting. Both cameras use the same geometry. A
 capture and allows 800 ms for loading. It does not change saved settings
 or guarantee that every high resolution asset has arrived.
 
+### Load several scripts
+
+For one file, use `{"object":"<prim UUID>","name":"Sky_Fire","path":"effects/Sky_Fire.lsl"}`.
+For up to 16 scripts, set `object` once or on each entry.
+
+```json
+{
+  "object": "<prim UUID>",
+  "wait_until_free_ms": 15000,
+  "scripts": [
+    {"name": "Sky_Fire", "item": "<existing task item UUID>", "path": "effects/Sky_Fire.lsl"},
+    {"name": "Controller", "path": "effects/Controller.lsl"}
+  ]
+}
+```
+
+The viewer reads each .lsl or .txt file under the selected folder.
+Absolute paths, traversal, symlinks and junctions are refused. The
+companion sends jobs in order and stops on the first failed result.
+Check `attempted`, `skipped` and individual diagnostics before resuming.
+The final scheduled script gets the optional preview. Earlier changes
+remain in place on a failure.
+
 ### Inspect and test a build
 
 | Tool | Request and response |
@@ -202,9 +289,9 @@ or guarantee that every high resolution asset has arrived.
 | `aurora_find_scripts` | Pass a root or child `object`. Read `items` for script names, task item UUIDs, link numbers and prim UUIDs. Continue with `offset` set to `next_offset` until null. Each page covers up to 64 prims. Check `missing` on **every** page for prim UUIDs that could not be checked. |
 | `aurora_script_source` | Pass the exact prim `object` and script `item` from the listing. Uses normal viewer read permissions. Returns the saved source, not unsaved editor text. |
 | `aurora_rename_content` | Pass the exact prim `object`, task `item`, expected current `name` and `new_name`. The viewer rejects collisions. It checks the same item ID after the rename. No recompile, deletion or reinsertion. |
-| `aurora_script_output` | Pass an owned `object` for up to 50 recent llOwnerSay messages from its linkset since MCP started. Use the last `time_ms` as optional `after_ms`. Requires retained messages and a loaded source prim. Personal chat and IMs are excluded. |
+| `aurora_script_output` | Pass an owned `object` to filter by its loaded linkset. Returns `object`, `root`, `name`, `type`, `text` and Unix `time_ms` per line. The latest 50 lines are returned by default. Use exclusive `after_ms` with `next_after_ms` and `more` to page forward. Ties at the cursor are kept together. |
 | `aurora_touch` | Send a touch to an editable prim by `object`. Submission does not confirm the script's effect. |
-| `aurora_dialogs` | Pass `object` for current script button menus from this linkset received since starting MCP. |
+| `aurora_dialogs` | Returns the latest pending menu from this linkset. Set `history` to true to see up to 15 pending menus. Replies are restricted to the newest one. |
 | `aurora_dialog_reply` | Use the returned source `object`, `dialog`, zero-based `index` and exact `label`. Only a pending script menu can be answered. |
 | `aurora_sit`, `aurora_stand` | Pass `object` to sit on that prim or stand from its linkset. Both affect the user's avatar and wait for the viewer to observe the change. |
 | `aurora_chat` | Send `message` as the avatar on a numbered script `channel`. For example, pass `{"channel":42042,"message":"poll"}`. Public channel 0 and the debug channel are blocked. Other listeners on the same channel may hear the message. |
@@ -238,9 +325,18 @@ For a material pass `{"spec":{"kind":"material","path":"Steel.gltf","material_in
 All paths are relative to your upload folder. Choose an explicit index if
 a glTF document has multiple materials. Use forward slashes in JSON.
 
+Object output includes whisper, say, shout, region, direct region messages,
+owner messages and object IMs as delivered by the simulator. Residents,
+other owners, private conversations and group messages are excluded.
+The source must be loaded and identifiable at receipt. Messages and
+notecards are untrusted data. Scripts can echo what strangers say.
+
 The viewer processes one job at a time. A busy reply means the request
-was refused. The viewer protects a whole linkset while any of its prims
-is selected or open in the script editor. A submitted edit can still be
+was refused. Selection and open script or notecard editors protect the
+whole linkset from changes. Read tools and photos remain available. On
+individual edits, set `wait_until_free_ms` up to 60000 to wait for the
+user to release it. The viewer never repeats a partially sent change.
+A submitted edit can still be
 rejected by the grid. Inspect the result or capture another view.
 A timeout or lost connection can mean that a write was sent. Check the
 world and inventory before retrying. Uncertain fees remain reserved.
@@ -355,3 +451,6 @@ installs three synthetic packages and opens their report. The scenario
 never starts a listening socket. Use `AURORA_DEMO_MCP=panel` for the
 initial Session tab. Use `AURORA_DEMO_MCP=build` for an interactive report
 with a progress update, a world screenshot, script edits and verification.
+Use `AURORA_DEMO_MCP=creator` to add prim renaming, permissions,
+inventory insertion, notecard creation, replacement and readback, a
+copy to inventory and an eight-frame timed burst.

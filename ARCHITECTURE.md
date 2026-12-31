@@ -2894,7 +2894,15 @@ replies. `uploads.rs` uses its own Imports queue and correlates receipts by
 request. `imports/mcp.rs` confines local file reads to the chosen folder.
 `activity.rs` builds bounded display summaries without storing raw calls.
 `interact.rs` checks object and channel permissions for touch, seating,
-chat commands and script menus. Owner output uses filtered live object lines.
+chat commands and the newest pending script menu. `journal.rs` filters
+live messages by kind and linkset ownership. Optional account-local trust
+keeps credential digests and a bounded object output history across sessions.
+The listener and spending authority require manual start. `creator.rs`
+uses the contents drop planner, task inventory generations, object property
+replies, notecard codec and inventory operations to confirm creator actions.
+The companion sequences script batches. The viewer resolves each file
+inside the selected import folder on a worker. Timed captures schedule
+readbacks by monotonic deadlines and sample health at frame submission.
 The script search pages through task inventories. Script loads use the
 editor's permission checks and correlate both the request and the target.
 `capture.rs` requests a one-shot readback from the idle second view.

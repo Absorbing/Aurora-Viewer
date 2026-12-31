@@ -15,7 +15,9 @@ use uuid::Uuid;
 #[serde(deny_unknown_fields)]
 struct Envelope {
     session: Uuid,
+    key: Option<Uuid>,
     action: Action,
+    wait_until_free_ms: Option<u32>,
     screenshot: Option<super::capture::View>,
 }
 
@@ -27,7 +29,9 @@ pub(super) struct Reply {
 pub(super) struct Call {
     pub received: std::time::Instant,
     pub session: Uuid,
+    pub key: Option<Uuid>,
     pub action: Action,
+    pub wait_until_free_ms: Option<u32>,
     pub reply: Reply,
 }
 
@@ -87,13 +91,16 @@ fn serve(mut socket: TcpStream, tx: mpsc::SyncSender<Call>, ctx: egui::Context, 
     }
     let result = if let Ok(Envelope {
         session,
+        key,
         action,
+        wait_until_free_ms,
         screenshot,
     }) = serde_json::from_slice(&line)
         && !session.is_nil()
+        && wait_until_free_ms.is_none_or(|ms| ms <= 60_000)
     {
         let (reply, rx) = mpsc::channel();
-        let screenshot = if matches!(action, Action::Screenshot { .. }) {
+        let screenshot = if matches!(action, Action::Screenshot { .. } | Action::Burst { .. }) {
             None
         } else {
             screenshot
@@ -106,7 +113,9 @@ fn serve(mut socket: TcpStream, tx: mpsc::SyncSender<Call>, ctx: egui::Context, 
             .try_send(Call {
                 received: std::time::Instant::now(),
                 session,
+                key,
                 action,
+                wait_until_free_ms,
                 reply: Reply { tx: reply, screenshot },
             })
             .is_err()

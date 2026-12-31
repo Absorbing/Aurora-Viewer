@@ -96,7 +96,7 @@ impl TaskNotecard {
 }
 
 impl App {
-    fn task_notecard_item(&self, object: Uuid, item: Uuid) -> Option<InvItem> {
+    pub(super) fn task_notecard_item(&self, object: Uuid, item: Uuid) -> Option<InvItem> {
         let idx = self.world.objects.index_of_uuid(&object)?;
         let metadata = self
             .build
@@ -195,12 +195,16 @@ impl App {
     }
 
     pub(super) fn task_notecard_preview(&mut self, object: Uuid, item: Uuid, asset: Uuid, result: Result<Vec<u8>, String>) {
+        self.mcp_note_loaded(object, item, asset, &result);
         if let Some(d) = self.task_notecards.get_mut(&(object, item)) {
             d.load(item, asset, result);
         }
     }
 
     pub(super) fn task_notecard_saved(&mut self, request: Uuid, object: Uuid, item: Uuid, result: Result<Uuid, String>) {
+        if self.mcp_note_saved(request, object, item, &result) {
+            return;
+        }
         let Some(d) = self.task_notecards.get_mut(&(object, item)) else {
             return;
         };

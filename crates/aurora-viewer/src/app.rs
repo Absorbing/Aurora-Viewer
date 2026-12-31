@@ -17408,6 +17408,11 @@ impl App {
         // while a photo is drawn (app/gaming_mode.rs)
         let hidden = self.occluded || self.window_hidden.minimized(&gfx.window).unwrap_or(false);
         crate::window_show::tell_cover(&gfx.window);
+        let cap = if !hidden && !self.in_front() && !timed && !gfx.renderer.vr_engaged() {
+            self.mcp.background_cap(cap, &self.settings, crate::cli::get().fps_limit)
+        } else {
+            cap
+        };
         let cap = gaming_mode::cap(cap, self.gaming_mode_pauses() && !timed, hidden, self.outside.focused());
         // the mode the window presents in, not the setting: Windows' DLSS
         // frame generation presents in the vsync-off mode whatever it says

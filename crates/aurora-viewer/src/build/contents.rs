@@ -381,7 +381,7 @@ impl BuildTool {
         self.create_task_item(o.key.region, item);
     }
 
-    fn create_task_item(&mut self, handle: aurora_net::RegionHandle, item: TaskItem) {
+    pub(crate) fn create_task_item(&mut self, handle: aurora_net::RegionHandle, item: TaskItem) {
         let tag = self.next_tag;
         self.next_tag += 1;
         self.caps.insert(tag, super::edits::CapPurpose::CreateTaskItem(item.parent_id));

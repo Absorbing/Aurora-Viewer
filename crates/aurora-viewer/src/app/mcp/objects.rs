@@ -23,6 +23,7 @@ pub(super) struct Edit {
 // preserves the user's selection. Pace large linksets and allow partial data.
 struct Lookup {
     ids: Vec<Uuid>,
+    pending: HashSet<Uuid>,
     next: usize,
     after: Instant,
     deadline: Instant,
@@ -35,28 +36,25 @@ pub(super) fn name(app: &App, id: Uuid) -> Option<&str> {
 fn names(app: &mut App, lookup: &mut Option<Lookup>, ids: impl Iterator<Item = Uuid>) -> bool {
     let now = Instant::now();
     let query = lookup.get_or_insert_with(|| Lookup {
-        ids: ids.filter(|id| name(app, *id).is_none()).take(256).collect(),
+        ids: ids.take(256).collect(),
+        pending: HashSet::new(),
         next: 0,
         after: now,
         deadline: now + Duration::from_secs(6),
     });
-    if now >= query.deadline || query.ids.iter().all(|id| name(app, *id).is_some()) {
+    if now >= query.deadline || (query.next == query.ids.len() && query.pending.is_empty()) {
         return true;
     }
     if now >= query.after && query.next < query.ids.len() {
         let end = (query.next + 8).min(query.ids.len());
         for &id in &query.ids[query.next..end] {
-            if name(app, id).is_some() {
-                continue;
-            }
             let Some(i) = app.world.objects.index_of_uuid(&id) else { continue };
-            if locked(app, i) || !allowed(app, i) {
+            if !allowed(app, i) {
                 continue;
             }
             let Some(o) = app.world.objects.get(i) else { continue };
-            for cmd in app.build.prim_properties_query(&app.world, o.key) {
-                app.send(cmd)
-            }
+            query.pending.insert(id);
+            app.mcp.queries.extend(app.build.prim_properties_query(&app.world, o.key));
         }
         query.next = end;
         query.after = now + Duration::from_millis(100);
@@ -81,7 +79,11 @@ fn locked(app: &App, idx: usize) -> bool {
         .documents
         .iter()
         .filter_map(|doc| world.objects.index_of_uuid(&doc.target.object));
-    overlaps(world, idx, selected.chain(scripts))
+    let notes = app
+        .task_notecards
+        .keys()
+        .filter_map(|(object, _)| world.objects.index_of_uuid(object));
+    overlaps(world, idx, selected.chain(scripts).chain(notes))
 }
 
 fn overlaps(world: &crate::world::World, idx: usize, mut editing: impl Iterator<Item = usize>) -> bool {
@@ -110,11 +112,16 @@ fn allowed(app: &App, idx: usize) -> bool {
     })
 }
 
-pub(super) fn editable(app: &App, id: Uuid) -> Result<usize, String> {
+pub(super) fn readable(app: &App, id: Uuid) -> Result<usize, String> {
     let idx = app.world.objects.index_of_uuid(&id).ok_or("unknown_object")?;
     if !allowed(app, idx) {
         return Err("modify_denied".into());
     }
+    Ok(idx)
+}
+
+pub(super) fn editable(app: &App, id: Uuid) -> Result<usize, String> {
+    let idx = readable(app, id)?;
     if locked(app, idx) {
         return Err("user_editing_linkset".into());
     }
@@ -126,6 +133,7 @@ fn inventory(app: &App, query: &str, kind: Option<&str>, offset: usize) -> Resul
         None => None,
         Some("texture") => Some(0),
         Some("object") => Some(6),
+        Some("notecard") => Some(7),
         Some("mesh") => Some(49),
         Some("script") => Some(10),
         Some("material") => Some(57),
@@ -144,7 +152,10 @@ fn inventory(app: &App, query: &str, kind: Option<&str>, offset: usize) -> Resul
         .filter(|it| query.is_empty() || it.name.to_lowercase().contains(&query))
         .skip(offset)
         .take(50)
-        .map(|it| json!({"item":it.id,"name":it.name,"type":it.asset_type,"folder":it.parent}))
+        .map(|it| {
+            json!({"item":it.id,"name":it.name,"type":it.asset_type,"folder":it.parent,
+            "next_owner":super::creator::permissions(it.next_owner_mask)})
+        })
         .collect();
     Ok(Step::Finish(json!({"ok":true,"items":items,"loaded_only":true})))
 }
@@ -186,11 +197,12 @@ fn nearby(app: &mut App, radius: f32, offset: usize, lookup: &mut Option<Lookup>
         })
         .collect();
     Ok(Step::Finish(
-        json!({"ok":true,"objects":objects,"names_complete":ids.iter().all(|id|name(app,*id).is_some())}),
+        json!({"ok":true,"objects":objects,"names_complete":ids.iter().all(|id|name(app,*id).is_some()),
+            "names_fresh":lookup.as_ref().is_some_and(|q| q.pending.is_empty() && q.next == q.ids.len())}),
     ))
 }
 
-fn inspect(app: &App, id: Uuid) -> Result<Step, String> {
+fn inspect(app: &App, id: Uuid, fresh: bool) -> Result<Step, String> {
     let idx = app
         .world
         .objects
@@ -210,13 +222,21 @@ fn inspect(app: &App, id: Uuid) -> Result<Step, String> {
         .or_else(|| crate::scene::Scene::object_transform(w, idx, std::time::Instant::now(), 0).map(|(p, r, _)| (p, r)))
         .ok_or("object_not_ready")?;
     let mesh = o.visual_volume().sculpt.filter(|s| s.is_mesh());
+    let now = Instant::now();
     let links: Vec<_> = members
         .iter()
         .enumerate()
         .map(|(n, id)| {
-            json!({
-                "link":if members.len()==1{0}else{n+1},"object":id,"name":name(app,*id)
-            })
+            let idx = w.objects.index_of_uuid(id)?;
+            let part = w.objects.get(idx)?;
+            let transform =
+                build::worn_edit_values(w, idx).or_else(|| crate::scene::Scene::object_transform(w, idx, now, 0).map(|(p, r, _)| (p, r)));
+            Some(json!({
+                "link":if members.len()==1{0}else{n+1},"object":id,"name":name(app,*id),
+                "position":transform.map(|(p,_)|p.to_array()),"rotation":transform.map(|(_,r)|r.to_array()),
+                "scale":part.scale.to_array(),"space":space(w,idx),
+                "next_owner":app.build.props.get(id).map(|p| super::creator::permissions(p.next_owner_mask))
+            }))
         })
         .collect();
     let faces = match mesh {
@@ -225,7 +245,8 @@ fn inspect(app: &App, id: Uuid) -> Result<Step, String> {
     };
     Ok(Step::Finish(json!({
         "ok":true,"object":id,"root":w.objects.get(root).map(|p| p.full_id),"space":space(w,idx),
-        "name":name(app,id),"links":links,"names_complete":members.iter().all(|id|name(app,*id).is_some()),
+        "name":name(app,id),"links":links,"names_complete":members.iter().all(|id|name(app,*id).is_some()),"names_fresh":fresh,
+        "next_owner":app.build.props.get(&id).map(|p| super::creator::permissions(p.next_owner_mask)),
         "user_editing":locked(app,idx),"members":members,"position":pos.to_array(),"rotation":rot.to_array(),
         "scale":o.scale.to_array(),"faces":faces,"modify":app.build.can_modify(w, idx)
     })))
@@ -368,7 +389,7 @@ impl Edit {
         }
     }
 
-    pub(super) fn poll(&mut self, app: &mut App) -> Result<Step, String> {
+    pub(super) fn poll(&mut self, app: &mut App, session: Uuid) -> Result<Step, String> {
         match &self.action {
             Action::ScriptErrors { object } => {
                 let idx = app
@@ -415,7 +436,11 @@ impl Edit {
                 if !names(app, &mut self.lookup, ids.into_iter()) {
                     return Ok(Step::Wait);
                 }
-                inspect(app, *object)
+                inspect(
+                    app,
+                    *object,
+                    self.lookup.as_ref().is_some_and(|q| q.pending.is_empty() && q.next == q.ids.len()),
+                )
             }
             Action::Apply { object, item, face, kind } => apply(app, *object, *item, *face, *kind),
             Action::Transform {
@@ -445,7 +470,7 @@ impl Edit {
                     if created.next().is_some() || pos.distance(target) > 16.0 {
                         return Err("ambiguous_rez_check_world".into());
                     }
-                    let Step::Finish(mut result) = inspect(app, id)? else {
+                    let Step::Finish(mut result) = inspect(app, id, false)? else {
                         return Ok(Step::Wait);
                     };
                     result["candidate"] = json!(true);
@@ -512,26 +537,34 @@ impl Edit {
                 }
                 Ok(Step::Wait)
             }
-            other => super::interact::poll(app, other, &mut self.interaction),
+            other => super::interact::poll(app, other, &mut self.interaction, session),
         }
     }
 }
 
 impl App {
     pub(in crate::app) fn mcp_link_props(&mut self, props: &[aurora_net::build::ObjectProps]) {
-        if let Some(Work::Object(edit)) = self.mcp.job.as_mut().map(|job| &mut job.work)
-            && let Some(tool) = &mut edit.tool
-        {
-            tool.merge_properties(props.to_vec());
+        if let Some(Work::Creator(change)) = self.mcp.job.as_mut().map(|job| &mut job.work) {
+            change.properties(props);
+        }
+        if let Some(Work::Object(edit)) = self.mcp.job.as_mut().map(|job| &mut job.work) {
+            if let Some(query) = &mut edit.lookup {
+                for p in props.iter().filter(|p| p.full) {
+                    query.pending.remove(&p.object_id);
+                }
+            }
+            if let Some(tool) = &mut edit.tool {
+                tool.merge_properties(props.to_vec());
+            }
         }
     }
 
     pub(super) fn mcp_flush_link(&mut self) {
-        let commands = match self.mcp.job.as_mut().map(|job| &mut job.work) {
-            Some(Work::Object(Edit { tool: Some(tool), .. })) => std::mem::take(&mut tool.out),
-            _ => return,
+        let Some(Work::Object(edit)) = self.mcp.job.as_mut().map(|job| &mut job.work) else {
+            return;
         };
-        for cmd in commands {
+        let Some(tool) = &mut edit.tool else { return };
+        for cmd in std::mem::take(&mut tool.out) {
             self.send(cmd);
         }
     }

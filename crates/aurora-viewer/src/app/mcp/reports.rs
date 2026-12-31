@@ -217,7 +217,7 @@ impl App {
         self.mcp_store(report);
         if self.demo
             && self.mcp.server.is_none()
-            && std::env::var("AURORA_DEMO_MCP").as_deref() == Ok("build")
+            && matches!(std::env::var("AURORA_DEMO_MCP").as_deref(), Ok("build" | "creator"))
             && let Some(job) = self.mcp.live.get(&run.session).map(|r| r.job)
         {
             self.mcp_build_action(

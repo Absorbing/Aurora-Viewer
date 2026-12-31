@@ -326,10 +326,17 @@ simulator's physics.
   for coordinates and a copyable object ID. Saved reports reopen here.
   Activity shows what changed on each object. Paired clients can inspect
   scripts across a linkset, rename task items, read permitted sources and
-  owner messages, use object menus, sit, stand and send channel commands.
+  chat and script IMs from your own objects, use the latest object menu,
+  sit, stand and send channel commands. Import LSL files in batches,
+  insert inventory, read or update notecards, change next-owner rights,
+  rename prims and take copies. Inspect any link while editing and let
+  a pending change wait until you finish. Optionally remember clients
+  and keep the last 1,000 object messages. Start MCP manually each time.
   Paired calls include a world image by default. Choose the view for one
   call, including midday lighting and temporary level of detail, or skip
-  the image. The companion manages the temporary PNG files.
+  the image. Capture timed bursts and check the actual frame times,
+  particle count, frame rate, focus and detail. The companion manages
+  the temporary PNG files.
   See the [local MCP setup and tool reference](../scripts/AURORA_MCP.md).
 
 - **LiveMesh**: see your Blender or Maya mesh in the viewer while you edit it, with

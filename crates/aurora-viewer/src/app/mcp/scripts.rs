@@ -17,6 +17,7 @@ pub(super) struct Script {
     stage: Stage,
     list_offset: Option<usize>,
     reading: bool,
+    file: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
 }
 
 // Read the scripts of a page of prims, never the agent's inventory or
@@ -47,7 +48,7 @@ impl Search {
         if w.rlva.has("showinv") {
             return Err("inventory_query_refused".into());
         }
-        let idx = objects::editable(app, self.object)?;
+        let idx = objects::readable(app, self.object)?;
         let members: Vec<_> = crate::build::family(w, crate::build::root_of(w, idx))
             .into_iter()
             .filter_map(|i| w.objects.get(i))
@@ -90,7 +91,7 @@ impl Search {
             let index = self.next;
             self.next += 1;
             let id = self.members[index];
-            let Ok(i) = objects::editable(app, id) else {
+            let Ok(i) = objects::readable(app, id) else {
                 self.missing.push(id);
                 continue;
             };
@@ -151,7 +152,25 @@ impl Script {
             stage: Stage::Start,
             list_offset: None,
             reading: false,
+            file: None,
         }
+    }
+
+    pub(super) fn input(app: &App, object: Uuid, name: String, source: Option<String>, path: Option<String>, item: Option<Uuid>) -> Self {
+        let mut script = Self::new(object, name, String::new(), item);
+        match (source, path) {
+            (Some(text), None) => script.source = text,
+            (None, Some(path)) => {
+                let root = app.mcp.root.trim().to_owned();
+                let (tx, rx) = std::sync::mpsc::channel();
+                script.file = Some(rx);
+                app.scene.jobs.execute(move || {
+                    let _ = tx.send(super::folder::script_text(&root, &path));
+                });
+            }
+            _ => {} // Empty source is rejected before any item is created.
+        }
+        script
     }
 
     pub(super) fn read(object: Uuid, item: Uuid) -> Self {
@@ -170,11 +189,26 @@ impl Script {
 
     pub(super) fn poll(&mut self, app: &mut App) -> Result<Step, String> {
         let object = self.object;
-        let idx = objects::editable(app, object)?;
+        let read_only = self.reading || self.list_offset.is_some();
+        let idx = if read_only {
+            objects::readable(app, object)?
+        } else {
+            objects::editable(app, object)?
+        };
+        if let Some(rx) = &self.file {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.source = result?;
+                    self.file = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(Step::Wait),
+                Err(_) => return Err("script_file_unavailable".into()),
+            }
+        }
         if self.reading && (app.world.rlva.has("viewscript") || app.world.rlva.has("showinv")) {
             return Err("script_read_denied".into());
         }
-        if !self.reading && (!app.world.rlva_can_save_script(object) || !app.build.contents_items_editable(&app.world, idx)) {
+        if !read_only && (!app.world.rlva_can_save_script(object) || !app.build.contents_items_editable(&app.world, idx)) {
             return Err("script_edit_denied".into());
         }
         let o = app.world.objects.get(idx).ok_or("unknown_object")?;
@@ -264,7 +298,10 @@ impl Script {
                         .iter()
                         .skip(offset)
                         .take(50)
-                        .map(|it| json!({"item":it.item_id,"name":it.name,"type":it.asset_type}))
+                        .map(|it| {
+                            json!({"item":it.item_id,"name":it.name,"type":it.asset_type,
+                            "next_owner":super::creator::permissions(it.next_owner_mask)})
+                        })
                         .collect();
                     return Ok(Step::Finish(
                         json!({"ok":true,"object":object,"items":items,"total":inv.items.len()}),

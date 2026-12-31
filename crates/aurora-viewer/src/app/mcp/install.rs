@@ -77,6 +77,7 @@ enum Task {
     Finish,
     // Only inserted by the fixed offline Activity exercise below.
     Demo(fn(Uuid, Uuid, [f32; 3]) -> Action),
+    DemoNote(Uuid, bool),
     Final,
 }
 
@@ -286,7 +287,8 @@ impl Run {
                 Action::Script {
                     object: obj()?,
                     name: s.name,
-                    source: s.source,
+                    source: Some(s.source),
+                    path: None,
                     item: None,
                 }
             }
@@ -312,6 +314,21 @@ impl Run {
             Task::Finish => {
                 row.done = true;
                 return Ok(None);
+            }
+            Task::DemoNote(item, read) => {
+                if !app.demo {
+                    return Err("offline_only".into());
+                }
+                if read {
+                    Action::ReadNotecard { object: obj()?, item }
+                } else {
+                    Action::WriteNotecard {
+                        object: obj()?,
+                        item: Some(item),
+                        name: "Welcome".into(),
+                        text: "Updated instructions".into(),
+                    }
+                }
             }
             Task::Demo(step) => {
                 if !app.demo {
@@ -339,8 +356,36 @@ impl Run {
             }
         }
         if result["ok"] != true {
-            self.report.detail = Some(result.clone());
+            if method != "burst" {
+                self.report.detail = Some(result.clone());
+            }
             return Err(result["error"].as_str().unwrap_or("step_failed").to_string());
+        }
+        if self.report.demo && method == "write_notecard" && result["created"] == true {
+            let note = uuid(&result["item"])?;
+            self.queue.push_front((i, Task::DemoNote(note, true)));
+            self.queue.push_front((i, Task::DemoNote(note, false)));
+        }
+        if self.report.demo && method == "read_notecard" && result["text"] != "Updated instructions" {
+            return Err("demo_notecard_readback_failed".into());
+        }
+        if self.report.demo && method == "burst" {
+            let frames = result["frames"].as_array().ok_or("missing_burst")?;
+            if frames.len() != 8
+                || frames
+                    .iter()
+                    .any(|f| !f["png"].is_string() || !f["timestamp_ms"].is_i64() || !f["health"]["fps"].is_number())
+            {
+                return Err("invalid_burst".into());
+            }
+            for f in frames {
+                log::info!(
+                    "MCP demo frame {} requested {} health {}",
+                    f["timestamp_ms"],
+                    f["scheduled_ms"],
+                    f["health"]
+                );
+            }
         }
         match method {
             "upload" => {
@@ -429,7 +474,7 @@ impl App {
             return;
         }
         self.panels.mcp = true;
-        if !matches!(mode.as_str(), "install" | "activity" | "build") {
+        if !matches!(mode.as_str(), "install" | "activity" | "build" | "creator") {
             return;
         }
         let item = Uuid::from_u128(8100);
@@ -448,7 +493,7 @@ impl App {
         ]});
         if let Ok(plan) = serde_json::from_value(plan) {
             let session = Uuid::new_v4();
-            if mode == "build" {
+            if matches!(mode.as_str(), "build" | "creator") {
                 self.mcp_build_action(
                     session,
                     Action::BeginBuild {
@@ -466,7 +511,7 @@ impl App {
                 );
             }
             let result = self.mcp_install(plan, session);
-            if matches!(mode.as_str(), "activity" | "build")
+            if matches!(mode.as_str(), "activity" | "build" | "creator")
                 && let Some(run) = self.mcp.run.as_mut()
             {
                 if mode == "activity" {
@@ -475,6 +520,49 @@ impl App {
                 // The last package has a script whose UUID is known only after
                 // insertion. Exercise the ordinary read, rename and readback paths.
                 let before_finish = run.queue.len() - 2;
+                if mode == "creator" {
+                    let extra = [
+                        Task::Demo(|object, _, _| Action::RenameObject {
+                            object,
+                            name: "Plaza sign".into(),
+                        }),
+                        Task::Demo(|object, _, _| Action::Inspect { object }),
+                        Task::Demo(|object, _, _| Action::GetNextOwner {
+                            object: Some(object),
+                            item: None,
+                        }),
+                        Task::Demo(|object, _, _| Action::SetNextOwner {
+                            object: Some(object),
+                            item: None,
+                            modify: true,
+                            copy: true,
+                            transfer: false,
+                        }),
+                        Task::Demo(|object, _, _| Action::PutContent {
+                            object,
+                            item: Uuid::from_u128(8104),
+                        }),
+                        Task::Demo(|object, _, _| Action::WriteNotecard {
+                            object,
+                            item: None,
+                            name: "Welcome".into(),
+                            text: "Instructions".into(),
+                        }),
+                        Task::Demo(|object, _, _| Action::TakeCopy {
+                            object,
+                            folder: Some(Uuid::from_u128(8000)),
+                        }),
+                        Task::Demo(|_, _, _| Action::Burst {
+                            count: 8,
+                            interval_ms: 300,
+                            start_ms: Some(chrono::Utc::now().timestamp_millis() + 2000),
+                            view: super::capture::View::default(),
+                        }),
+                    ];
+                    for task in extra.into_iter().rev() {
+                        run.queue.insert(before_finish, (2, task));
+                    }
+                }
                 let steps = [
                     Task::Insert(Script {
                         name: "New Script".into(),
@@ -483,7 +571,7 @@ impl App {
                     }),
                     Task::Demo(|object, _, _| Action::Inspect { object }),
                     Task::Demo(|object, _, _| Action::Touch { object }),
-                    Task::Demo(|object, _, _| Action::Dialogs { object }),
+                    Task::Demo(|object, _, _| Action::Dialogs { object, history: None }),
                     Task::Demo(|object, _, _| Action::ScriptOutput { object, after_ms: None }),
                     Task::Demo(|_, _, target| Action::Screenshot {
                         eye: (Vec3::from_array(target) + Vec3::new(0., -4., 1.)).to_array(),

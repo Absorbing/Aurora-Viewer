@@ -2,10 +2,12 @@
 //! calls may write, checks permissions at dispatch and owns the upload budget.
 mod activity;
 mod capture;
+mod creator;
 mod folder;
 mod install;
 mod interact;
 mod interactive;
+mod journal;
 mod objects;
 mod operations;
 mod panel;
@@ -85,6 +87,39 @@ enum Action {
         object: Uuid,
         offset: Option<usize>,
     },
+    PutContent {
+        object: Uuid,
+        item: Uuid,
+    },
+    ReadNotecard {
+        object: Uuid,
+        item: Uuid,
+    },
+    WriteNotecard {
+        object: Uuid,
+        name: String,
+        item: Option<Uuid>,
+        text: String,
+    },
+    GetNextOwner {
+        object: Option<Uuid>,
+        item: Option<Uuid>,
+    },
+    SetNextOwner {
+        object: Option<Uuid>,
+        item: Option<Uuid>,
+        copy: bool,
+        modify: bool,
+        transfer: bool,
+    },
+    RenameObject {
+        object: Uuid,
+        name: String,
+    },
+    TakeCopy {
+        object: Uuid,
+        folder: Option<Uuid>,
+    },
     ScriptErrors {
         object: Uuid,
     },
@@ -121,6 +156,7 @@ enum Action {
     },
     Dialogs {
         object: Uuid,
+        history: Option<bool>,
     },
     DialogReply {
         object: Uuid,
@@ -166,8 +202,15 @@ enum Action {
     Script {
         object: Uuid,
         name: String,
-        source: String,
+        source: Option<String>,
+        path: Option<String>,
         item: Option<Uuid>,
+    },
+    Burst {
+        count: u32,
+        interval_ms: u32,
+        start_ms: Option<i64>,
+        view: capture::View,
     },
     Screenshot {
         eye: [f32; 3],
@@ -197,6 +240,13 @@ impl Action {
             Self::Cancel { .. } => "cancel",
             Self::ConfirmRez { .. } => "confirm_rez",
             Self::Contents { .. } => "contents",
+            Self::PutContent { .. } => "put_content",
+            Self::ReadNotecard { .. } => "read_notecard",
+            Self::WriteNotecard { .. } => "write_notecard",
+            Self::GetNextOwner { .. } => "get_next_owner",
+            Self::SetNextOwner { .. } => "set_next_owner",
+            Self::RenameObject { .. } => "rename_object",
+            Self::TakeCopy { .. } => "take_copy",
             Self::ScriptErrors { .. } => "script_errors",
             Self::ScriptOutput { .. } => "script_output",
             Self::ScriptSource { .. } => "script_source",
@@ -219,6 +269,7 @@ impl Action {
             Self::Link { .. } => "link",
             Self::Script { .. } => "script",
             Self::Screenshot { .. } => "screenshot",
+            Self::Burst { .. } => "burst",
         }
     }
 }
@@ -234,8 +285,12 @@ pub(super) struct Panel {
     started: std::time::SystemTime,
     agent: Uuid,
     clients: Vec<Uuid>,
+    fps_target: u32,
+    journal: journal::Journal,
+    pause: bool,
     pairing: Option<(Uuid, Instant)>,
     job: Option<Box<Job>>,
+    queries: Vec<NetCommand>,
     preview: Option<Box<capture::Preview>>,
     history: VecDeque<activity::Entry>,
     live: std::collections::HashMap<Uuid, reports::Report>,
@@ -261,8 +316,12 @@ impl Default for Panel {
             started: std::time::SystemTime::now(),
             agent: Uuid::nil(),
             clients: Vec::new(),
+            fps_target: 30,
+            journal: Default::default(),
+            pause: false,
             pairing: None,
             job: None,
+            queries: Vec::new(),
             preview: None,
             history: VecDeque::new(),
             live: Default::default(),
@@ -284,10 +343,12 @@ struct Job {
     activity: activity::Entry,
     region: Option<(u32, u32)>,
     began: Instant,
+    wait_free: Option<Duration>,
     work: Work,
 }
 
 enum Work {
+    Creator(Box<creator::Change>),
     Sort(Box<operations::Sort>),
     ContentsChange(operations::ContentsChange),
     Verify(operations::Verify),
@@ -295,8 +356,9 @@ enum Work {
     Import(Box<uploads::Import>),
     Script(scripts::Script),
     Search(Box<scripts::Search>),
-    Object(objects::Edit),
+    Object(Box<objects::Edit>),
     Capture(capture::Photo),
+    Burst(Box<capture::Burst>),
 }
 
 enum Step {
@@ -321,6 +383,7 @@ fn code(session: Uuid) -> String {
 
 impl Panel {
     fn stop(&mut self) {
+        self.journal.disconnect();
         self.server = None;
         self.clients.clear();
         self.pairing = None;
@@ -390,6 +453,9 @@ impl App {
             return;
         }
         self.mcp_preview_tick();
+        if self.mcp.server.is_some() && self.mcp_ready() && !self.mcp.clients.is_empty() {
+            self.mcp.journal.observe(&self.world, self.mcp.started);
+        }
         if self.mcp.pairing.is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(90)) {
             self.mcp.pairing = None;
         }
@@ -419,19 +485,35 @@ impl App {
         let mut remaining = self.mcp.remaining;
         let step = if !self.mcp_ready() || job.region != self.world.main_origin() {
             Step::Finish(error("world_changed_or_restricted"))
+        } else if let Some(limit) = job.wait_free
+            && job
+                .activity
+                .targets
+                .iter()
+                .any(|id| objects::editable(self, *id).err().as_deref() == Some("user_editing_linkset"))
+        {
+            if job.began.elapsed() < limit {
+                Step::Wait
+            } else {
+                Step::Finish(error("user_editing_linkset"))
+            }
         } else if job.began.elapsed() > Duration::from_secs(110) {
             Step::Finish(error("timed_out_check_inventory_and_world"))
         } else {
+            // Only wait before dispatch. A partially sent change is never replayed.
+            job.wait_free = None;
             match &mut job.work {
                 Work::Verify(v) => v.poll(self),
                 Work::Confirm(v) => v.poll(self),
                 Work::ContentsChange(v) => v.poll(self),
                 Work::Sort(v) => v.poll(self),
                 Work::Import(task) => task.poll(self, &mut remaining),
-                Work::Object(edit) => edit.poll(self),
+                Work::Object(edit) => edit.poll(self, job.session),
+                Work::Creator(change) => change.poll(self),
                 Work::Script(script) => script.poll(self),
                 Work::Search(search) => search.poll(self),
                 Work::Capture(photo) => photo.poll(self),
+                Work::Burst(burst) => burst.poll(self),
             }
             .unwrap_or_else(|reason| Step::Finish(error(&reason)))
         };
@@ -451,6 +533,9 @@ impl App {
                 if let Work::Capture(photo) = &mut job.work {
                     self.mcp.picture(&result, &result, photo);
                 }
+                if let Work::Burst(burst) = &mut job.work {
+                    burst.record(&mut self.mcp, &result);
+                }
                 self.mcp.history.push_front(job.activity);
                 self.mcp.history.truncate(100);
                 if let Some(reply) = job.reply {
@@ -465,6 +550,10 @@ impl App {
             }
             Step::Wait => {
                 self.mcp.job = Some(job);
+                // The offline simulator can reply synchronously. Install the job first.
+                for cmd in std::mem::take(&mut self.mcp.queries) {
+                    self.send(cmd);
+                }
                 self.mcp_flush_link();
             }
             Step::Send(cmd) => {
@@ -479,14 +568,23 @@ impl App {
         let wire::Call {
             received,
             session,
+            key,
             action,
+            wait_until_free_ms,
             reply,
         } = call;
         if received.elapsed() > Duration::from_secs(10) {
             let _ = reply.tx.send(error("stale_call"));
             return;
         }
-        if let Some(answer) = self.mcp.authorize(session, matches!(action, Action::Connect)) {
+        let connect = matches!(action, Action::Connect);
+        if !self.mcp.clients.contains(&session) && self.mcp.clients.len() < 8 && self.mcp.journal.resume(session, key) {
+            self.mcp.clients.push(session);
+        }
+        if let Some(answer) = self.mcp.authorize(session, connect) {
+            if answer["pending"] == true {
+                self.mcp.journal.pending(session, key);
+            }
             if answer["paired"] == true {
                 self.mcp_answer(reply, answer);
             } else {
@@ -516,6 +614,7 @@ impl App {
                     "ok":true, "demo":self.demo, "ready":ready, "busy":busy,"job":self.mcp.run.as_ref().map(|r|r.report.job),
                     "active_build":self.mcp.live.get(&session).filter(|_|ready && !self.world.rlva.has("showinv")).map(reports::Report::brief),
                     "limit":self.mcp.limit, "remaining":self.mcp.remaining, "uploads":!folder.is_empty(),
+                    "remembered":self.mcp.journal.trusted(session),"background_fps_target":self.mcp.fps_target,
                     "import_folder":(!folder.is_empty()).then_some(folder),
                     "position":ready.then(|| self.world.agent.position.to_array())
                 }),
@@ -547,7 +646,7 @@ impl App {
             );
             return;
         }
-        if !ready || busy || (self.mcp.preview.is_some() && matches!(action, Action::Screenshot { .. })) {
+        if !ready || busy || (self.mcp.preview.is_some() && matches!(action, Action::Screenshot { .. } | Action::Burst { .. })) {
             let mut result = error(if ready { "busy" } else { "not_ready_or_restricted" });
             if ready && self.mcp.live.contains_key(&session) {
                 let activity = activity::Entry::begin(self, &action, session);
@@ -564,7 +663,28 @@ impl App {
             self.mcp_answer(reply, result);
             return;
         }
+        let wait = match &action {
+            Action::Script { .. }
+            | Action::RenameContent { .. }
+            | Action::RemoveScript { .. }
+            | Action::Link { .. }
+            | Action::Transform { .. }
+            | Action::Apply { .. }
+            | Action::Touch { .. }
+            | Action::Sit { .. }
+            | Action::Stand { .. }
+            | Action::DialogReply { .. }
+            | Action::PutContent { .. }
+            | Action::WriteNotecard { .. }
+            | Action::SetNextOwner { .. }
+            | Action::RenameObject { .. }
+            | Action::TakeCopy { .. } => wait_until_free_ms,
+            _ => None,
+        };
         self.mcp_begin(action, session, Some(reply));
+        if let Some(job) = self.mcp.job.as_mut() {
+            job.wait_free = wait.map(|ms| Duration::from_millis(ms.into()));
+        }
     }
     fn mcp_cancel(&mut self) {
         if self.mcp.run.is_some() {
@@ -590,6 +710,13 @@ impl App {
         let method = action.label();
         let activity = activity::Entry::begin(self, &action, session);
         let work = match action {
+            Action::PutContent { .. }
+            | Action::ReadNotecard { .. }
+            | Action::WriteNotecard { .. }
+            | Action::GetNextOwner { .. }
+            | Action::SetNextOwner { .. }
+            | Action::RenameObject { .. }
+            | Action::TakeCopy { .. } => Work::Creator(Box::new(creator::Change::new(action))),
             Action::Verify { targets } => Work::Verify(operations::Verify::new(targets)),
             Action::FindScripts { object, offset } => Work::Search(Box::new(scripts::Search::new(object, offset.unwrap_or(0)))),
             Action::Organize { items, folder } => Work::Sort(Box::new(operations::Sort::new(items, folder))),
@@ -621,8 +748,15 @@ impl App {
                 object,
                 name,
                 source,
+                path,
                 item,
-            } => Work::Script(scripts::Script::new(object, name, source, item)),
+            } => Work::Script(scripts::Script::input(self, object, name, source, path, item)),
+            Action::Burst {
+                count,
+                interval_ms,
+                start_ms,
+                view,
+            } => Work::Burst(Box::new(capture::Burst::new(self, count, interval_ms, start_ms, view))),
             Action::Screenshot {
                 eye,
                 target,
@@ -640,7 +774,7 @@ impl App {
                 midday.unwrap_or(false),
                 lod_factor,
             )),
-            other => Work::Object(objects::Edit::new(other)),
+            other => Work::Object(Box::new(objects::Edit::new(other))),
         };
         self.mcp.job = Some(Box::new(Job {
             session,
@@ -650,6 +784,7 @@ impl App {
             work,
             region: self.world.main_origin(),
             began: Instant::now(),
+            wait_free: None,
         }));
     }
 }

@@ -82,7 +82,7 @@ impl Verify {
         let mut poses = Vec::new();
         for target in &self.targets {
             let id = target.object;
-            let i = objects::editable(app, id)?;
+            let i = objects::readable(app, id)?;
             let w = &app.world;
             let obj = w.objects.get(i).ok_or("unknown_object")?;
             if obj.parent_id != 0 || !seen.insert(id) || build::root_of(w, i) != i {
@@ -194,7 +194,7 @@ pub(super) fn folders(app: &App, query: String, offset: usize) -> Result<Step, S
         .collect::<Vec<_>>();
     Ok(Step::Finish(json!({"ok":true,"root":inv.root,"folders":page,"total":hits.len()})))
 }
-fn destination(app: &App, id: Uuid) -> bool {
+pub(super) fn destination(app: &App, id: Uuid) -> bool {
     let inv = &app.world.inventory;
     actions::destination(inv, id)
         && actions::under(inv, id, inv.root)
@@ -329,6 +329,14 @@ impl App {
         }
     }
     pub(in crate::app) fn mcp_sort_reply(&mut self, request: Uuid, result: &Result<Reply, String>) -> bool {
+        if let Some(Work::Creator(change)) = self.mcp.job.as_mut().map(|j| &mut j.work)
+            && change.inventory_reply(request, result.is_ok())
+        {
+            if let Ok(reply) = result {
+                self.world.inventory.apply(reply.contents.clone());
+            }
+            return true;
+        }
         let Some(Work::Sort(s)) = self.mcp.job.as_mut().map(|j| &mut j.work) else {
             return false;
         };

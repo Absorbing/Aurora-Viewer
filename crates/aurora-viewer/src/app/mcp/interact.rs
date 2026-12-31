@@ -2,52 +2,15 @@
 use super::{Action, App, Step, objects};
 use crate::{
     build,
-    world::{
-        ChatKind, Origin,
-        notifications::{Data, Response},
-    },
+    world::notifications::{Data, Response},
 };
 use aurora_net::{ChatType, NetCommand};
 use serde_json::json;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 fn valid_command(channel: i32, text: &str) -> bool {
     channel != 0 && channel != i32::MAX && !text.trim().is_empty() && text.len() <= 512 && !text.chars().any(char::is_control)
-}
-
-fn owner_line(kind: ChatKind, origin: Origin, blocked: bool, time: SystemTime, start: SystemTime) -> bool {
-    !blocked && origin == Origin::Live && time >= start && matches!(kind, ChatKind::Object(ChatType::OwnerSay))
-}
-
-fn output(app: &App, object: Uuid, after: Option<u64>) -> Result<Step, String> {
-    let w = &app.world;
-    let i = objects::editable(app, object)?;
-    let root = build::root_of(w, i);
-    let own = w
-        .objects
-        .get(root)
-        .is_some_and(|o| o.owner_id == w.agent_id || o.update_flags & crate::ui::context::flags::OBJECT_YOU_OWNER != 0);
-    if !own || w.rlva.has("shownames") || w.rlva.has("recvchat") {
-        return Err("owner_output_denied".into());
-    }
-    let mut lines: Vec<_> = w
-        .chat
-        .iter()
-        .rev()
-        .filter(|l| owner_line(l.kind, l.origin, l.blocked, l.time, app.mcp.started))
-        .filter(|l| w.objects.index_of_uuid(&l.source).is_some_and(|i| build::root_of(w, i) == root))
-        .filter_map(|l| {
-            let at = l.time.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_millis() as u64;
-            if after.is_some_and(|a| at <= a) {
-                return None;
-            }
-            Some(json!({"time_ms":at,"object":l.source,"name":l.from,"text":l.text}))
-        })
-        .take(50)
-        .collect();
-    lines.reverse();
-    Ok(Step::Finish(json!({"ok":true,"object":object,"lines":lines})))
 }
 
 fn seat(app: &mut App, object: Uuid, sit: bool, started: &mut Option<Instant>) -> Result<Step, String> {
@@ -94,10 +57,10 @@ fn seat(app: &mut App, object: Uuid, sit: bool, started: &mut Option<Instant>) -
     Ok(Step::send(cmd))
 }
 
-pub(super) fn poll(app: &mut App, action: &Action, started: &mut Option<Instant>) -> Result<Step, String> {
+pub(super) fn poll(app: &mut App, action: &Action, started: &mut Option<Instant>, session: Uuid) -> Result<Step, String> {
     let w = &app.world;
     match action {
-        Action::ScriptOutput { object, after_ms } => output(app, *object, *after_ms),
+        Action::ScriptOutput { object, after_ms } => app.mcp.journal.output(app, session, *object, *after_ms),
         Action::Touch { object } => {
             let i = objects::editable(app, *object)?;
             let o = w.objects.get(i).ok_or("unknown_object")?;
@@ -137,8 +100,13 @@ pub(super) fn poll(app: &mut App, action: &Action, started: &mut Option<Instant>
             app.send(cmd);
             Ok(Step::Finish(json!({"ok":true,"channel":channel,"submitted":true})))
         }
-        Action::Dialogs { object } | Action::DialogReply { object, .. } => {
-            let idx = objects::editable(app, *object)?;
+        Action::Dialogs { object, .. } | Action::DialogReply { object, .. } => {
+            let idx = if matches!(action, Action::Dialogs { .. }) {
+                objects::readable(app, *object)?
+            } else {
+                objects::editable(app, *object)?
+            };
+            let history = matches!(action, Action::Dialogs { history: Some(true), .. });
             if w.rlva.has("shownames") || w.rlva.has("recvchat") {
                 return Err("dialog_restricted".into());
             }
@@ -165,7 +133,7 @@ pub(super) fn poll(app: &mut App, action: &Action, started: &mut Option<Instant>
                 }
                 if let Action::DialogReply { dialog, index, label, .. } = action {
                     if n.id != *dialog {
-                        continue;
+                        return Err("menu_changed_or_denied".into());
                     }
                     if source != object
                         || buttons.get(*index) != Some(label)
@@ -184,7 +152,7 @@ pub(super) fn poll(app: &mut App, action: &Action, started: &mut Option<Instant>
                     return Ok(Step::Finish(json!({"ok":true,"object":object,"dialog":dialog,"submitted":true})));
                 }
                 menus.push(json!({"object":source,"dialog":n.id,"message":n.body,"buttons":buttons,"channel":channel}));
-                if menus.len() == 15 {
+                if !history || menus.len() == 15 {
                     break;
                 }
             }
@@ -200,17 +168,6 @@ pub(super) fn poll(app: &mut App, action: &Action, started: &mut Option<Instant>
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn output_excludes_people_history_and_pre_session_lines() {
-        let t = SystemTime::now();
-        let owner = ChatKind::Object(ChatType::OwnerSay);
-        assert!(owner_line(owner, Origin::Live, false, t, t));
-        assert!(!owner_line(owner, Origin::Log, false, t, t));
-        assert!(!owner_line(owner, Origin::Live, true, t, t));
-        assert!(!owner_line(owner, Origin::Live, false, t, t + Duration::from_secs(1)));
-        assert!(!owner_line(ChatKind::Local(ChatType::Normal), Origin::Live, false, t, t));
-        assert!(!owner_line(ChatKind::Object(ChatType::Normal), Origin::Live, false, t, t));
-    }
     #[test]
     fn commands_stay_on_script_channels() {
         assert!(valid_command(-42042, "poll"));

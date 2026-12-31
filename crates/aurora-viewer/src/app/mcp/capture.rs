@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct View {
     eye: Option<[f32; 3]>,
@@ -61,6 +61,7 @@ impl Preview {
             "eye": self.photo.eye.to_array(), "target": self.photo.target.to_array(),
             "width": image["width"], "height": image["height"], "fov_degrees": self.photo.fov,
             "midday": image["midday"], "lod_factor": image["lod_factor"],
+            "timestamp_ms": image["timestamp_ms"], "health": image["health"].take(),
         });
         let _ = self.tx.send(self.answer);
     }
@@ -74,6 +75,8 @@ pub(super) struct Photo {
     midday: bool,
     lod: Option<f32>,
     start: Instant,
+    sample: Option<(i64, Value)>,
+    scheduled: Option<i64>,
     pixels: Option<Receiver<Picture>>,
     encoded: Option<Receiver<(Value, Option<egui::ColorImage>)>>,
     pub(super) thumbnail: Option<egui::TextureHandle>,
@@ -97,6 +100,8 @@ impl Photo {
             midday,
             lod,
             start: Instant::now(),
+            sample: None,
+            scheduled: None,
             pixels: None,
             encoded: None,
             thumbnail: None,
@@ -132,7 +137,15 @@ impl Photo {
         }
         if let Some(rx) = &self.encoded {
             return match rx.try_recv() {
-                Ok((result, thumb)) => {
+                Ok((mut result, thumb)) => {
+                    if let Some((time, health)) = self.sample.take() {
+                        result["timestamp_ms"] = json!(time);
+                        result["health"] = health;
+                        if let Some(due) = self.scheduled {
+                            result["scheduled_ms"] = json!(due);
+                            result["late_ms"] = json!(time - due);
+                        }
+                    }
                     self.thumbnail = thumb.map(|image| app.egui_ctx.load_texture("mcp-build", image, egui::TextureOptions::LINEAR));
                     Ok(Step::Finish(result))
                 }
@@ -180,6 +193,107 @@ impl Photo {
     }
 }
 
+// Each readback can finish on a different worker. Schedule by the original
+// deadline and retain the order of submission, independent of encoding speed.
+pub(super) struct Burst {
+    frames: Vec<(Photo, Option<Value>)>,
+}
+
+// A new second-view size can build a full renderer and compile its shaders.
+// Do that before the event, even when the caller keeps the default LOD.
+const BURST_WARMUP_MS: i64 = 1500;
+
+fn schedule(count: u32, interval: u32, delay: i64, size: [u32; 2]) -> bool {
+    (2..=16).contains(&count)
+        && (50..=5000).contains(&interval)
+        && (-1000..=80_000).contains(&delay)
+        && delay + i64::from((count - 1) * interval) <= 85_000
+        && (size[0] as u64).saturating_mul(size[1] as u64).saturating_mul(count as u64) <= 8_388_608
+}
+
+impl Burst {
+    pub(super) fn new(app: &App, count: u32, interval: u32, start: Option<i64>, view: View) -> Self {
+        let mut frames = Vec::new();
+        let now = Instant::now();
+        let clock = chrono::Utc::now().timestamp_millis();
+        let start = start.unwrap_or(clock + BURST_WARMUP_MS);
+        let delay = start.saturating_sub(clock);
+        let size = [view.width.unwrap_or(960), view.height.unwrap_or(540)];
+        if schedule(count, interval, delay, size) {
+            for i in 0..count {
+                let mut photo = view.clone().photo(app.camera.position, app.camera.forward(), app.camera.fov_y);
+                let offset = i64::from(i * interval);
+                photo.start = now + Duration::from_millis((delay + offset).max(0) as u64);
+                photo.scheduled = Some(start + offset);
+                frames.push((photo, None));
+            }
+        }
+        Self { frames }
+    }
+
+    fn index(&self) -> Option<usize> {
+        let i = self
+            .frames
+            .iter()
+            .position(|(p, r)| r.is_none() && p.pixels.is_none() && p.encoded.is_none())?;
+        let p = &self.frames[i].0;
+        let lead = if i == 0 { BURST_WARMUP_MS as u64 } else { 0 };
+        (p.start <= Instant::now() + Duration::from_millis(lead)).then_some(i)
+    }
+
+    fn lod_photo(&self) -> Option<&Photo> {
+        // Keep the requested LOD between exposures without taking extra pictures.
+        let first = &self.frames.first()?.0;
+        if first.start > Instant::now() + Duration::from_millis(BURST_WARMUP_MS as u64) {
+            return None;
+        }
+        self.frames
+            .iter()
+            .find(|(p, r)| r.is_none() && p.pixels.is_none() && p.encoded.is_none())
+            .map(|(p, _)| p)
+    }
+
+    fn next_mut(&mut self) -> Option<&mut Photo> {
+        let index = self.index()?;
+        Some(&mut self.frames[index].0)
+    }
+
+    pub(super) fn poll(&mut self, app: &App) -> Result<Step, String> {
+        if self.frames.is_empty() {
+            return Err("invalid_burst_size_or_schedule".into());
+        }
+        let mut done = true;
+        for (photo, result) in &mut self.frames {
+            if result.is_some() {
+                continue;
+            }
+            match photo.poll(app) {
+                Ok(Step::Finish(value)) => *result = Some(value),
+                Err(reason) => *result = Some(json!({"ok":false,"error":reason,"scheduled_ms":photo.scheduled})),
+                _ => done = false,
+            }
+        }
+        if !done {
+            return Ok(Step::Wait);
+        }
+        let mut answer = json!({"ok":true});
+        let frames: Vec<_> = self.frames.iter_mut().filter_map(|(_, v)| v.take()).collect();
+        if frames.iter().any(|v| v["ok"] != true) {
+            answer = super::error("burst_incomplete");
+        }
+        answer["frames"] = Value::Array(frames);
+        Ok(Step::Finish(answer))
+    }
+
+    pub(super) fn record(&mut self, panel: &mut super::Panel, answer: &Value) {
+        if let Some(frames) = answer["frames"].as_array() {
+            for ((photo, _), frame) in self.frames.iter_mut().zip(frames) {
+                panel.picture(answer, frame, photo)
+            }
+        }
+    }
+}
+
 impl App {
     pub(super) fn mcp_answer(&mut self, reply: wire::Reply, answer: Value) {
         let Some(view) = reply.screenshot else {
@@ -194,7 +308,9 @@ impl App {
         };
         if !self.mcp_ready() {
             self.mcp_picture_error(preview, "not_ready_or_restricted");
-        } else if self.mcp.preview.is_some() || matches!(self.mcp.job.as_ref().map(|job| &job.work), Some(Work::Capture(_))) {
+        } else if self.mcp.preview.is_some()
+            || matches!(self.mcp.job.as_ref().map(|job| &job.work), Some(Work::Capture(_) | Work::Burst(_)))
+        {
             self.mcp_picture_error(preview, "second_camera_busy");
         } else {
             self.mcp.preview = Some(Box::new(preview));
@@ -228,6 +344,7 @@ impl App {
     pub(in crate::app) fn mcp_lod(&self) -> Option<f32> {
         let photo = match self.mcp.job.as_ref().map(|job| &job.work) {
             Some(Work::Capture(photo)) => photo,
+            Some(Work::Burst(b)) => b.lod_photo()?,
             _ => &self.mcp.preview.as_ref()?.photo,
         };
         photo.lod.filter(|_| photo.valid() && photo.encoded.is_none() && self.mcp_ready())
@@ -237,8 +354,10 @@ impl App {
         if !self.mcp_ready() {
             return None;
         }
+        let front = self.seen_in_front();
         let photo = match self.mcp.job.as_mut().map(|job| &mut job.work) {
             Some(Work::Capture(photo)) => photo,
+            Some(Work::Burst(b)) => b.next_mut()?,
             _ => &mut self.mcp.preview.as_mut()?.photo,
         };
         if photo.pixels.is_some() || photo.encoded.is_some() || !photo.valid() || (photo.midday && self.world.rlva.has("setenv")) {
@@ -270,8 +389,19 @@ impl App {
         let size = photo.size;
         let fov_y = photo.fov.to_radians();
         // Give the shared scene several frames to request geometry at the new LOD.
-        let warming = photo.lod.is_some() && photo.start.elapsed() < Duration::from_millis(800);
+        let warming = if photo.scheduled.is_some() {
+            Instant::now() < photo.start
+        } else {
+            photo.lod.is_some() && photo.start.elapsed() < Duration::from_millis(800)
+        };
         let readback = (!warming).then(|| {
+            // Sample when the renderer is given this frame, before readback and PNG encoding.
+            photo.sample = Some((chrono::Utc::now().timestamp_millis(), json!({
+                "fps":self.perf.fps, "particles_drawn":if self.settings.world_overlays.hide_particles {0} else {self.scene.particles.live},
+                "particle_limit":self.settings.max_particles, "lod_factor":photo.lod.unwrap_or(self.settings.lod_factor),
+                "in_front":front,"focused":self.focused,"occluded":self.occluded,
+                "background_fps_target":self.mcp.fps_target
+            })));
             let (tx, rx) = mpsc::channel();
             photo.pixels = Some(rx);
             tx
@@ -296,6 +426,15 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn burst_has_a_bounded_schedule_and_memory_budget() {
+        assert!(schedule(8, 300, 5000, [960, 540]));
+        assert!(!schedule(8, 300, -3000, [960, 540]));
+        assert!(!schedule(16, 5000, 60_000, [960, 540]));
+        assert!(!schedule(16, 300, 0, [2560, 1440]));
+        assert!(!schedule(0, 300, 0, [960, 540]));
+    }
 
     #[test]
     fn per_call_views_inherit_the_camera_or_use_explicit_region_coordinates() {

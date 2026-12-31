@@ -6,6 +6,7 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from unittest.mock import patch
@@ -20,6 +21,84 @@ def rpc(method, params=None, ident=1):
 
 
 class Protocol(unittest.TestCase):
+    def test_file_batch_checks_inputs_and_stops_on_compile_failure(self):
+        scripts = [{"name": "Sky_Fire", "path": "effects/Sky_Fire.lsl", "item": "old"},
+                   {"name": "Next", "path": "Next.lsl", "object": "other"}, {"name": "Last", "source": "code"}]
+        with patch.object(mcp, "exchange", side_effect=[{"ok": True, "item": "old", "running": True},
+                                                       {"ok": False, "item": "new", "error": "compile_failed",
+                                                        "errors": ["(1,4) error"]}]) as ex:
+            result = mcp.call("aurora_script", {"object": "o", "scripts": scripts, "wait_until_free_ms": 5000})
+            receipt = json.loads(result["content"][0]["text"])
+            self.assertEqual(receipt["skipped"], 1)
+            self.assertTrue(result["isError"])
+            self.assertEqual(receipt["results"][1]["errors"], ["(1,4) error"])
+            self.assertEqual(ex.call_count, 2)
+            self.assertEqual(ex.call_args_list[0].args[0], dict(type="script", **scripts[0], object="o",
+                                                               screenshot=False, wait_until_free_ms=5000))
+            self.assertEqual(ex.call_args_list[1].args[0]["object"], "other")
+        with patch.object(mcp, "exchange") as ex:
+            for wrong in ({"source": "code", "path": "bad.lsl"}, {"path": "C:\\bad.lsl"}, {"path": "../bad.lsl"},
+                          {"path": "a.txt:extra.lsl"}, {"path": "x.zip"}, {"path": "script.lsl", "type": "rez"}):
+                with self.assertRaises(ValueError):
+                    mcp.call("aurora_script", {"object": "o", "scripts": [scripts[0], dict(name="X", **wrong)]})
+            ex.assert_not_called()
+
+    def test_burst_keeps_real_timing_and_health_for_every_image(self):
+        frames = [{"timestamp_ms": 5000 + i * 301, "health": {"fps": 39, "particles_drawn": 8192, "particle_limit": 8192},
+                   "png": PNG, "ok": True} for i in range(8)]
+        pictures = mcp.Pictures()
+        try:
+            with patch.object(mcp, "PICTURES", pictures), patch.object(mcp.time, "time", return_value=4), \
+                    patch.object(mcp, "exchange", return_value={"ok": True, "frames": frames}) as ex:
+                response = mcp.call("aurora_burst", dict(start_at="1970-01-01T00:00:05Z", view={"midday": True}))
+                ex.assert_called_once_with(dict(type="burst", start_ms=5000, interval_ms=300, count=8, view={"midday": True}))
+            self.assertEqual(len(response["content"]), 9)
+            saved = json.loads(response["content"][0]["text"])["frames"]
+            self.assertEqual(saved[7]["timestamp_ms"], 7107)
+            self.assertEqual(saved[7]["health"]["particles_drawn"], 8192)
+            for i, image in enumerate(saved):
+                self.assertEqual(image["image_index"], i)
+                self.assertEqual(Path(image["screenshot_path"]).read_bytes(), base64.b64decode(PNG))
+        finally:
+            if pictures.folder:
+                pictures.folder.cleanup()
+
+    def test_burst_bounds_and_local_clock(self):
+        with patch.object(mcp.time, "time", return_value=1000000000):
+            clock = mcp.dt.datetime.fromtimestamp(1000000005).strftime("%H:%M:%S")
+            self.assertEqual(mcp.burst_request(dict(start_at=clock))["start_ms"], 1000000005000)
+            for args in [dict(count=0), dict(count=True), dict(interval_ms=1), dict(start_ms=3),
+                         dict(view={"width": 2560, "height": 1440}), dict(start_ms=1000000090000),
+                         dict(start_ms=1000000005000, start_at=clock)]:
+                with self.assertRaises(ValueError):
+                    mcp.burst_request(args)
+
+    def test_creator_commands_and_write_wait(self):
+        for op, args in [("put_content", dict(object="o", item="i")), ("read_notecard", dict(object="o", item="n")),
+                         ("write_notecard", dict(object="o", item="n", text="Next", name="Config")),
+                         ("get_next_owner", dict(item="i")), ("take_copy", dict(object="o", folder="f")),
+                         ("set_next_owner", dict(object="o", item="i", copy=True, modify=False, transfer=False)),
+                         ("rename_object", dict(object="o", name="Cab", wait_until_free_ms=40000)),
+                         ("dialogs", dict(object="o", history=True))]:
+            with patch.object(mcp, "exchange", return_value={"ok": True}) as ex:
+                mcp.call("aurora_" + op, args)
+                ex.assert_called_once_with(dict(type=op, **args))
+        with patch.object(mcp, "exchange") as ex:
+            for op, args in [("get_next_owner", {}), ("take_copy", {"object": "o", "wait_until_free_ms": True}),
+                             ("set_next_owner", dict(object="o", copy=False, modify=True, transfer=False)),
+                             ("rename_object", dict(object="o", name="Cab", wait_until_free_ms=60001))]:
+                with self.assertRaises(ValueError):
+                    mcp.call("aurora_" + op, args)
+            ex.assert_not_called()
+
+    def test_client_key_survives_restart_without_sharing_across_clients(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, LOCALAPPDATA=folder, AURORA_MCP_CLIENT=""):
+            one = mcp.client_key({"name": "Claude"})
+            self.assertEqual(len(one), 32)
+            self.assertEqual(mcp.client_key({"name": "Claude"}), one)
+            self.assertNotEqual(mcp.client_key({"name": "Codex"}), one)
+            self.assertIsNone(mcp.client_key({}))
+
     def test_interactive_build_is_discoverable_and_uses_the_returned_job(self):
         instructions = mcp.handle(rpc("initialize", {}))["result"]["instructions"]
         for name, required in [("begin_build", ["name"]), ("update_build", ["job", "message"]),

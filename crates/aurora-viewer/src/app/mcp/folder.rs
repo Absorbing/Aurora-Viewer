@@ -1,4 +1,4 @@
-//! The only saved MCP preference is a local, per-avatar directory.
+//! The import directory is local to each avatar.
 //! A paired status request lists one level on its socket worker.
 use super::Panel;
 use serde_json::{Value, json};
@@ -45,6 +45,45 @@ fn link(meta: &fs::Metadata) -> bool {
 #[cfg(not(windows))]
 fn link(meta: &fs::Metadata) -> bool {
     meta.is_symlink()
+}
+
+pub(super) fn script_text(root: &str, relative: &str) -> Result<String, String> {
+    use aurora_net::scripts::MAX_SOURCE;
+    use std::io::Read;
+    let root = Path::new(root);
+    if !root.is_absolute() || !root.is_dir() {
+        return Err(UNAVAILABLE.into());
+    }
+    let base = root.canonicalize().map_err(|_| UNAVAILABLE)?;
+    let mut file = base.clone();
+    let invalid = "invalid_script_path";
+    if relative.len() > 4096 || relative.contains([':', '\0']) {
+        return Err(invalid.into());
+    }
+    for part in relative.split(['/', '\\']) {
+        if matches!(part, "" | "." | "..") || part.ends_with(['.', ' ']) {
+            return Err(invalid.into());
+        }
+        file.push(part);
+        if link(&fs::symlink_metadata(&file).map_err(|_| "script_file_missing")?) {
+            return Err(invalid.into());
+        }
+    }
+    let ext = file.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if !matches!(ext.as_str(), "lsl" | "txt") || !file.is_file() || !file.canonicalize().is_ok_and(|p| p.starts_with(&base)) {
+        return Err(invalid.into());
+    }
+    let mut text = String::new();
+    fs::File::open(&file)
+        .map_err(|_| "script_file_missing")?
+        .take(MAX_SOURCE as u64 + 4)
+        .read_to_string(&mut text)
+        .map_err(|_| "script_utf8_required")?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    if text.len() > MAX_SOURCE || text.trim().is_empty() || text.contains('\0') {
+        return Err("invalid_script_name_or_source".into());
+    }
+    Ok(text.to_owned())
 }
 
 struct Page {
@@ -141,6 +180,20 @@ pub(super) fn add_listing(answer: &mut Value, directory: &str, offset: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_utf8_scripts_inside_the_chosen_folder_only() {
+        let dir = std::env::temp_dir().join(format!("mcp-script-{}", Uuid::new_v4()));
+        fs::create_dir_all(dir.join("cab")).unwrap();
+        fs::write(dir.join("cab/Drive.lsl"), "\u{feff}default { }").unwrap();
+        fs::write(dir.join("input.dat"), "other").unwrap();
+        let root = dir.to_str().unwrap();
+        assert_eq!(script_text(root, "cab/Drive.lsl").unwrap(), "default { }");
+        for path in ["../Drive.lsl", "/cab/Drive.lsl", "cab\\..\\input.dat", "input.dat", "x:stream.lsl"] {
+            assert!(script_text(root, path).is_err());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn only_the_chosen_account_recovers_the_folder_after_restart() {

@@ -21,6 +21,14 @@ pub(super) fn title(method: &str) -> String {
     match method {
         "nearby" => tr!("mcp-act-nearby").to_string(),
         "inspect" => tr!("mcp-act-inspect").to_string(),
+        "put_content" => tr!("mcp-act-put").to_string(),
+        "read_notecard" => tr!("mcp-act-note-read").to_string(),
+        "write_notecard" => tr!("mcp-act-note-write").to_string(),
+        "get_next_owner" => tr!("mcp-act-perm-read").to_string(),
+        "set_next_owner" => tr!("mcp-act-perm-write").to_string(),
+        "rename_object" => tr!("mcp-act-rename-object").to_string(),
+        "take_copy" => tr!("mcp-act-take-copy").to_string(),
+        "burst" => tr!("mcp-act-burst").to_string(),
         "verify" => tr!("mcp-act-verify").to_string(),
         "contents" => tr!("mcp-act-contents").to_string(),
         "script" => tr!("mcp-act-script").to_string(),
@@ -86,6 +94,12 @@ impl Entry {
             details: Vec::new(),
         };
         row.object = match action {
+            GetNextOwner { object, .. } | SetNextOwner { object, .. } => *object,
+            PutContent { object, .. }
+            | WriteNotecard { object, .. }
+            | ReadNotecard { object, .. }
+            | RenameObject { object, .. }
+            | TakeCopy { object, .. } => Some(*object),
             Inspect { object }
             | ScriptOutput { object, .. }
             | ScriptErrors { object }
@@ -94,7 +108,7 @@ impl Entry {
             | Touch { object }
             | Sit { object }
             | Stand { object }
-            | Dialogs { object }
+            | Dialogs { object, .. }
             | DialogReply { object, .. }
             | Contents { object, .. }
             | Apply { object, .. }
@@ -119,6 +133,16 @@ impl Entry {
         match action {
             Script { name, .. } | RemoveScript { name, .. } => row.info.push(name.clone()),
             RenameContent { name, new_name, .. } => row.info.push(format!("{name} → {new_name}")),
+            PutContent { item: id, .. } => row.info.push(item(app, id)),
+            RenameObject { name, .. } | WriteNotecard { name, .. } => row.info.push(name.clone()),
+            SetNextOwner {
+                copy, modify, transfer, ..
+            } => row.info.push(format!(
+                "C {}   M {}   T {}",
+                u8::from(*copy),
+                u8::from(*modify),
+                u8::from(*transfer)
+            )),
             ScriptSource { item, .. } => row.details.push(item.to_string()),
             Transform {
                 position, rotation, scale, ..
@@ -152,6 +176,7 @@ impl Entry {
                 }
             }
             Chat { channel, .. } => row.subject = format!("/{channel}"),
+            Burst { count, interval_ms, .. } => row.subject = format!("{count} × {interval_ms} ms"),
             DialogReply { label, .. } => row.info.push(label.clone()),
             Inventory { query, .. } | Folders { query, .. } => row.subject = query.clone().unwrap_or_default(),
             Nearby { radius, .. } => row.subject = format!("{} m", radius.unwrap_or(64.)),
