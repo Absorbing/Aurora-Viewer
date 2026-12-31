@@ -130,6 +130,47 @@ on subsequent calls and removes the directory at normal shutdown.
 An interrupted process can leave files for the OS to clean up. If saving
 fails, `screenshot_file_error` accompanies the inline image.
 
+## Interactive builds
+
+Use **MCP control > Builds** to follow work that changes as the client
+inspects the results. The companion asks clients to begin a build for
+multi-step tasks. A client can still perform individual calls without
+opening a build. Those calls appear only in Activity.
+
+1. Check `aurora_status` for `active_build`. Resume the same task with
+   its `job` if present. Each paired client can have one open build.
+2. Call `aurora_begin_build` with `{"name":"LN64 Long Nose"}`. Save the
+   returned `job` UUID. The viewer now groups this client's operations,
+   including any individual steps of a package installation.
+3. Use the ordinary tools to inspect, quote, upload, rez, edit and check
+   the result. Each tracked reply has a `build` and a `build_step`.
+   Connection, status and report polls stay out of the timeline.
+4. Call `aurora_update_build` at meaningful milestones. For example,
+   `{"job":"<job UUID>","message":"Fitted the cab. Checking door clearance.","progress":60}`.
+   Progress is optional and ranges from 0 to 100. Omit it to keep the
+   last value. The percentage comes from the client.
+5. Use `aurora_finish_build` with a short result, for example
+   `{"job":"<job UUID>","status":"complete","summary":"Fitted the cab and tested both doors."}`.
+   A completed build shows 100%. Use `failed` or `cancelled` if the work
+   stops short. Wait for any active operation or installation to finish.
+
+Use `aurora_report` with the job UUID to read `report.interactive`.
+Review individual errors even if the client marked the build complete.
+Quotes do not count as spending. Uploaded amounts and unconfirmed
+reservations are shown separately. The last 500 steps are kept, newest
+first, with totals for the whole build and up to 8,192 distinct object IDs.
+The viewer keeps up to 50 temporary thumbnails for an hour. Reports store
+image dimensions or capture errors. They contain no PNGs or pairing keys.
+Names, milestones and summaries are saved and visible to paired clients
+on this account. Keep secrets and script text out of them. Use one line
+of up to 128, 512 and 1,024 UTF-8 bytes respectively.
+
+If the client goes away, select **End tracking** on the idle build or
+use `aurora_cancel` from the same client. This saves a cancelled report.
+It leaves access enabled and existing world changes in place. **Stop
+and revoke** ends all open builds and disconnects clients. Closing the
+panel lets the work continue.
+
 ## Creator workflow
 
 | Tool | Request and response |
@@ -207,7 +248,7 @@ world and inventory before retrying. Uncertain fees remain reserved.
 ## Package installation
 
 The **Session** tab controls pairing, the upload budget and the asset
-folder. **Builds** shows running and recent installations. Expand a package
+folder. **Builds** also shows running and recent installations. Expand a package
 for its target, object ID and operation counts. **Activity** lists tool
 calls. Closing the panel lets the current build continue.
 
@@ -283,7 +324,7 @@ visual checks. Never retry a partial build without inspecting its report.
 Cancellation stops future actions. It cannot undo charges, restore scripts
 or recall operations already sent.
 
-One JSON report per installation is written under the viewer account's
+One JSON report per installation or finished interactive build is written under the viewer account's
 `mcp/<inventory root UUID>` folder. The UI loads the 30 most recent
 reports. Older files remain on disk. The offline demo uses `mcp-demo`.
 Reports may contain object names, locations, UUIDs and compiler diagnostics.
@@ -312,4 +353,5 @@ For an automated offline run, also set `AURORA_DEMO_MCP=install` and
 `AURORA_DEMO_MEDIA_PACK=declined` in the demo environment. The viewer
 installs three synthetic packages and opens their report. The scenario
 never starts a listening socket. Use `AURORA_DEMO_MCP=panel` for the
-initial Session tab.
+initial Session tab. Use `AURORA_DEMO_MCP=build` for an interactive report
+with a progress update, a world screenshot, script edits and verification.

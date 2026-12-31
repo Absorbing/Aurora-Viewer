@@ -20,6 +20,37 @@ def rpc(method, params=None, ident=1):
 
 
 class Protocol(unittest.TestCase):
+    def test_interactive_build_is_discoverable_and_uses_the_returned_job(self):
+        instructions = mcp.handle(rpc("initialize", {}))["result"]["instructions"]
+        for name, required in [("begin_build", ["name"]), ("update_build", ["job", "message"]),
+                               ("finish_build", ["job", "summary"])]:
+            tool = "aurora_" + name
+            self.assertIn(tool, instructions)
+            self.assertEqual(mcp.TOOLS[tool]["inputSchema"]["required"], required)
+        with patch.object(mcp, "exchange", return_value={"ok": True, "job": "j"}) as ex:
+            response = mcp.call("aurora_begin_build", {"name": "LN64"})
+            job = json.loads(response["content"][0]["text"])["job"]
+            mcp.call("aurora_update_build", dict(job=job, message="Checking cab", progress=0, screenshot=False))
+            mcp.call("aurora_finish_build", dict(job=job, status="failed", summary="Missing paint"))
+            self.assertEqual([c.args[0] for c in ex.call_args_list], [
+                dict(type="begin_build", name="LN64"),
+                dict(type="update_build", job="j", message="Checking cab", progress=0, screenshot=False),
+                dict(type="finish_build", job="j", status="failed", summary="Missing paint"),
+            ])
+
+    def test_invalid_build_notes_and_progress_rejected_before_dispatch(self):
+        with patch.object(mcp, "exchange") as ex:
+            for op, args in [("begin_build", {"name": " "}), ("begin_build", {"name": "é" * 65}),
+                             ("update_build", {"message": "No job"}), ("update_build", {"job": "j", "message": "a\nb"}),
+                             ("finish_build", {"job": "j", "summary": " "}),
+                             ("finish_build", {"job": "j", "summary": "Done", "status": "running"})]:
+                with self.assertRaises(ValueError):
+                    mcp.call("aurora_" + op, args)
+            for progress in (-1, 101, True, 0.5, None):
+                with self.assertRaises(ValueError):
+                    mcp.call("aurora_update_build", dict(job="j", message="Checking", progress=progress))
+            ex.assert_not_called()
+
     def test_screenshot_options_rejected_before_dispatching_a_write(self):
         with patch.object(mcp, "exchange") as ex:
             for bad in [None, 0, {"path": "elsewhere"}, {"eye": [0, 0]}, {"height": True},

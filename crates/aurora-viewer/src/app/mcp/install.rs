@@ -18,7 +18,7 @@ use uuid::Uuid;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Plan {
-    name: String,
+    pub(super) name: String,
     #[serde(default)]
     max_cost: i32,
     folder: Option<Folder>,
@@ -429,7 +429,7 @@ impl App {
             return;
         }
         self.panels.mcp = true;
-        if mode != "install" && mode != "activity" {
+        if !matches!(mode.as_str(), "install" | "activity" | "build") {
             return;
         }
         let item = Uuid::from_u128(8100);
@@ -447,11 +447,31 @@ impl App {
             {"name":"Welcome board","item":item,"position":pos(1.5)}
         ]});
         if let Ok(plan) = serde_json::from_value(plan) {
-            let result = self.mcp_install(plan, Uuid::new_v4());
-            if mode == "activity"
+            let session = Uuid::new_v4();
+            if mode == "build" {
+                self.mcp_build_action(
+                    session,
+                    Action::BeginBuild {
+                        name: "Aurora Plaza".into(),
+                    },
+                );
+                let job = self.mcp.live[&session].job;
+                self.mcp_build_action(
+                    session,
+                    Action::UpdateBuild {
+                        job,
+                        message: "Placing three displays and testing the welcome board".into(),
+                        progress: Some(15),
+                    },
+                );
+            }
+            let result = self.mcp_install(plan, session);
+            if matches!(mode.as_str(), "activity" | "build")
                 && let Some(run) = self.mcp.run.as_mut()
             {
-                self.mcp.tab = 2;
+                if mode == "activity" {
+                    self.mcp.tab = 2;
+                }
                 // The last package has a script whose UUID is known only after
                 // insertion. Exercise the ordinary read, rename and readback paths.
                 let before_finish = run.queue.len() - 2;

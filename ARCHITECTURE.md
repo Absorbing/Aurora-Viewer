@@ -2868,6 +2868,13 @@ remain in progress.
 ## `aurora-viewer` in detail
 
 The opt-in local MCP panel lives in `app/mcp.rs` and `app/mcp/panel.rs`.
+`app/mcp/interactive.rs` groups receipts by paired process. The viewer
+associates each dispatched job with the initiating session. A client can
+update and finish only its own build. A separate event UUID ties an
+asynchronous preview to its action. Only the viewer holds the thumbnails.
+Closing the panel preserves live builds. Revoking access cancels them.
+The archive stores bounded event history, totals and client notes alongside
+the package reports. Existing reports load without an interactive section.
 `app/mcp/install.rs` turns a package manifest into a queue of individual
 operations. It checks the source item of a new root before making edits.
 `operations.rs` checks task inventory before and after renames and script removal,

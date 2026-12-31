@@ -49,6 +49,8 @@ pub(super) struct Report {
     pub error: Option<String>,
     pub detail: Option<Value>,
     pub packages: Vec<Row>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactive: Option<super::interactive::Build>,
     pub folder: Option<String>,
     pub land_impact: Option<f64>,
     #[serde(skip)]
@@ -67,12 +69,18 @@ impl Report {
             error: None,
             detail: None,
             packages: Vec::new(),
+            interactive: None,
             folder: None,
             land_impact: None,
             saved: None,
         }
     }
-    fn brief(&self) -> Value {
+    pub(super) fn brief(&self) -> Value {
+        if let Some(b) = &self.interactive {
+            return json!({"job":self.job, "name":self.name, "status":self.status, "phase":self.phase, "started":self.started,
+                "interactive":true, "progress":b.progress, "actions":b.actions, "failed":b.failed, "spent":b.spent,
+                "reserved":b.reserved, "objects":b.objects.len(), "screenshots":b.screenshots, "saved":self.saved});
+        }
         json!({"job":self.job,"name":self.name,"status":self.status,"phase":self.phase,"started":self.started,"done":self.packages.iter().filter(|p|p.done).count(),"total":self.packages.len(),"land_impact":self.land_impact,"saved":self.saved})
     }
 }
@@ -101,7 +109,7 @@ fn load(root: &Path) -> Vec<Report> {
                 return None;
             }
             let mut r: Report = serde_json::from_slice(&std::fs::read(f.path()).ok()?).ok()?;
-            if r.packages.is_empty() || r.packages.len() > 64 || r.index >= r.packages.len() {
+            if r.interactive.is_none() && (r.packages.is_empty() || r.packages.len() > 64 || r.index >= r.packages.len()) {
                 return None;
             }
             r.saved = Some(true);
@@ -142,7 +150,11 @@ impl Archive {
 }
 impl Panel {
     pub fn report(&self, id: Option<Uuid>) -> Value {
-        let reports = self.run.iter().map(|r| &r.report).chain(&self.archive.rows);
+        let reports = self
+            .live
+            .values()
+            .chain(self.run.iter().map(|r| &r.report))
+            .chain(&self.archive.rows);
         if let Some(id) = id {
             let Some(r) = reports.into_iter().find(|r| r.job == id) else {
                 return error("unknown_job");
@@ -155,10 +167,11 @@ impl Panel {
 }
 impl App {
     pub(super) fn mcp_archive(&mut self) {
+        self.mcp.pictures.retain(|(_, at, _)| at.elapsed().as_secs() < 3600);
         let a = &mut self.mcp.archive;
         a.poll();
         if a.root.is_none()
-            && (self.panels.mcp || self.mcp.run.is_some())
+            && (self.panels.mcp || self.mcp.run.is_some() || self.mcp.server.is_some() || !self.mcp.live.is_empty())
             && !self.world.agent_id.is_nil()
             && !self.world.inventory.root.is_nil()
         {
@@ -200,6 +213,30 @@ impl App {
             report.error,
             report.land_impact
         );
+        let complete = report.status == "complete";
+        self.mcp_store(report);
+        if self.demo
+            && self.mcp.server.is_none()
+            && std::env::var("AURORA_DEMO_MCP").as_deref() == Ok("build")
+            && let Some(job) = self.mcp.live.get(&run.session).map(|r| r.job)
+        {
+            self.mcp_build_action(
+                run.session,
+                super::Action::FinishBuild {
+                    job,
+                    summary: if complete {
+                        "Placed three displays, renamed the welcome board script and checked land impact."
+                    } else {
+                        "Placement stopped. Check the installation report."
+                    }
+                    .into(),
+                    status: (!complete).then_some(super::interactive::Outcome::Failed),
+                },
+            );
+        }
+    }
+
+    pub(super) fn mcp_store(&mut self, mut report: Report) {
         let a = &mut self.mcp.archive;
         if let Some(root) = a.root.clone() {
             let r = report.clone();
@@ -232,6 +269,12 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].job, r.job);
         assert_eq!(rows[0].packages[0].name, "Floor");
+        assert!(rows[0].interactive.is_none());
+        let mut live = Report::new("Cab".into(), true);
+        live.interactive = Some(Default::default());
+        live.status = "complete".into();
+        save(&dir, &live).unwrap();
+        assert!(load(&dir).iter().any(|r| r.job == live.job && r.interactive.is_some()));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

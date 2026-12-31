@@ -5,6 +5,7 @@ mod capture;
 mod folder;
 mod install;
 mod interact;
+mod interactive;
 mod objects;
 mod operations;
 mod panel;
@@ -52,6 +53,19 @@ enum Action {
         object: Uuid,
         item: Uuid,
         name: String,
+    },
+    BeginBuild {
+        name: String,
+    },
+    UpdateBuild {
+        job: Uuid,
+        message: String,
+        progress: Option<u8>,
+    },
+    FinishBuild {
+        job: Uuid,
+        summary: String,
+        status: Option<interactive::Outcome>,
     },
     Install {
         plan: Box<install::Plan>,
@@ -175,6 +189,9 @@ impl Action {
             Self::Organize { .. } => "organize",
             Self::Verify { .. } => "verify",
             Self::RemoveScript { .. } => "remove_script",
+            Self::BeginBuild { .. } => "begin_build",
+            Self::UpdateBuild { .. } => "update_build",
+            Self::FinishBuild { .. } => "finish_build",
             Self::Install { .. } => "install",
             Self::Report { .. } => "report",
             Self::Cancel { .. } => "cancel",
@@ -221,6 +238,8 @@ pub(super) struct Panel {
     job: Option<Box<Job>>,
     preview: Option<Box<capture::Preview>>,
     history: VecDeque<activity::Entry>,
+    live: std::collections::HashMap<Uuid, reports::Report>,
+    pictures: VecDeque<(Uuid, Instant, egui::TextureHandle)>,
     run: Option<install::Run>,
     archive: reports::Archive,
     tab: usize,
@@ -246,6 +265,8 @@ impl Default for Panel {
             job: None,
             preview: None,
             history: VecDeque::new(),
+            live: Default::default(),
+            pictures: VecDeque::new(),
             run: None,
             archive: Default::default(),
             tab: 0,
@@ -257,6 +278,7 @@ impl Default for Panel {
 }
 
 struct Job {
+    session: Uuid,
     reply: Option<wire::Reply>,
     method: &'static str,
     activity: activity::Entry,
@@ -303,6 +325,7 @@ impl Panel {
         self.clients.clear();
         self.pairing = None;
         self.agent = Uuid::nil();
+        self.pictures.clear();
         if let Some(preview) = self.preview.take() {
             preview.unavailable("stopped");
         }
@@ -342,6 +365,7 @@ impl App {
     }
 
     fn mcp_stop(&mut self) {
+        self.mcp_interrupt_builds();
         self.mcp_finish_run(Some("cancelled".into()));
         if let Some(mut job) = self.mcp.job.take() {
             if let Work::Object(edit) = &mut job.work {
@@ -423,6 +447,10 @@ impl App {
                 result["demo"] = json!(self.demo);
                 result["remaining"] = json!(remaining);
                 job.activity.finish(self, &result);
+                self.mcp.record(job.session, &job.activity, &mut result);
+                if let Work::Capture(photo) = &mut job.work {
+                    self.mcp.picture(&result, &result, photo);
+                }
                 self.mcp.history.push_front(job.activity);
                 self.mcp.history.truncate(100);
                 if let Some(reply) = job.reply {
@@ -468,12 +496,25 @@ impl App {
         }
         let ready = self.mcp_ready();
         let busy = self.mcp.job.is_some() || self.mcp.run.is_some();
+        if matches!(
+            action,
+            Action::BeginBuild { .. } | Action::UpdateBuild { .. } | Action::FinishBuild { .. }
+        ) {
+            let result = if !ready || self.world.rlva.has("showinv") {
+                error("not_ready_or_restricted")
+            } else {
+                self.mcp_build_action(session, action)
+            };
+            self.mcp_answer(reply, result);
+            return;
+        }
         if matches!(action, Action::Status { .. }) {
             let folder = self.mcp.root.trim();
             self.mcp_answer(
                 reply,
                 json!({
                     "ok":true, "demo":self.demo, "ready":ready, "busy":busy,"job":self.mcp.run.as_ref().map(|r|r.report.job),
+                    "active_build":self.mcp.live.get(&session).filter(|_|ready && !self.world.rlva.has("showinv")).map(reports::Report::brief),
                     "limit":self.mcp.limit, "remaining":self.mcp.remaining, "uploads":!folder.is_empty(),
                     "import_folder":(!folder.is_empty()).then_some(folder),
                     "position":ready.then(|| self.world.agent.position.to_array())
@@ -482,6 +523,11 @@ impl App {
             return;
         }
         if let Action::Cancel { job } = action {
+            if self.mcp.live.get(&session).is_some_and(|r| r.job == job) {
+                let result = self.mcp_close_build(session, job, interactive::Outcome::Cancelled, String::new());
+                self.mcp_answer(reply, result);
+                return;
+            }
             if self.mcp.run.as_ref().is_some_and(|r| r.session == session && r.report.job == job) {
                 self.mcp_cancel();
                 self.mcp_answer(reply, json!({"ok":true,"cancelled":job,"check_world":true}));
@@ -502,11 +548,19 @@ impl App {
             return;
         }
         if !ready || busy || (self.mcp.preview.is_some() && matches!(action, Action::Screenshot { .. })) {
-            self.mcp_answer(reply, error(if ready { "busy" } else { "not_ready_or_restricted" }));
+            let mut result = error(if ready { "busy" } else { "not_ready_or_restricted" });
+            if ready && self.mcp.live.contains_key(&session) {
+                let activity = activity::Entry::begin(self, &action, session);
+                self.mcp.record(session, &activity, &mut result);
+            }
+            self.mcp_answer(reply, result);
             return;
         }
-        if let Action::Install { plan } = action {
-            let result = self.mcp_install(*plan, session);
+        if matches!(action, Action::Install { .. }) {
+            let activity = activity::Entry::begin(self, &action, session);
+            let Action::Install { plan } = action else { unreachable!() };
+            let mut result = self.mcp_install(*plan, session);
+            self.mcp.record(session, &activity, &mut result);
             self.mcp_answer(reply, result);
             return;
         }
@@ -524,7 +578,7 @@ impl App {
             Ok(run) => {
                 let id = run.report.job;
                 self.mcp.run = Some(run);
-                self.mcp.selected = Some(id);
+                self.mcp.selected = Some(self.mcp.live.get(&session).map_or(id, |r| r.job));
                 if self.mcp.pairing.is_none() {
                     self.mcp.tab = 1;
                 }
@@ -550,8 +604,10 @@ impl App {
             Action::Upload { spec, max_cost } => {
                 if self.mcp.root.trim().is_empty() || max_cost.is_some_and(|n| n < 0) {
                     let reason = "set_import_folder_and_nonnegative_limit";
+                    let mut result = error(reason);
+                    self.mcp.record(session, &activity, &mut result);
                     if let Some(reply) = reply {
-                        self.mcp_answer(reply, error(reason));
+                        self.mcp_answer(reply, result);
                     } else {
                         self.mcp_finish_run(Some(reason.into()));
                     }
@@ -587,6 +643,7 @@ impl App {
             other => Work::Object(objects::Edit::new(other)),
         };
         self.mcp.job = Some(Box::new(Job {
+            session,
             reply,
             method,
             activity,

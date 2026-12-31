@@ -4716,6 +4716,7 @@ impl App {
         self.object_export = Default::default();
         self.cancel_unused_originals();
         self.particle_editor = Default::default();
+        self.mcp_interrupt_builds();
         self.mcp_finish_run(Some("logout".into()));
         self.mcp = Default::default();
         self.particle_inject = Default::default();

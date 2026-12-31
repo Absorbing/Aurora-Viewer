@@ -14,9 +14,10 @@ pub(super) struct Entry {
     pub subject: String,
     pub info: Vec<String>,
     pub details: Vec<String>,
-    object: Option<Uuid>,
+    pub(super) object: Option<Uuid>,
+    pub targets: Vec<Uuid>,
 }
-fn title(method: &str) -> String {
+pub(super) fn title(method: &str) -> String {
     match method {
         "nearby" => tr!("mcp-act-nearby").to_string(),
         "inspect" => tr!("mcp-act-inspect").to_string(),
@@ -79,6 +80,7 @@ impl Entry {
             when: chrono::Local::now().format("%H:%M:%S").to_string(),
             status: "running",
             object: None,
+            targets: Vec::new(),
             subject: String::new(),
             info: Vec::new(),
             details: Vec::new(),
@@ -109,6 +111,11 @@ impl Entry {
             row.subject = subject(app, id);
             row.details.push(id.to_string());
         }
+        row.targets = match action {
+            Link { objects } => objects.clone(),
+            Verify { targets } => targets.iter().map(|t| t.object).collect(),
+            _ => row.object.into_iter().collect(),
+        };
         match action {
             Script { name, .. } | RemoveScript { name, .. } => row.info.push(name.clone()),
             RenameContent { name, new_name, .. } => row.info.push(format!("{name} → {new_name}")),
@@ -150,6 +157,7 @@ impl Entry {
             Nearby { radius, .. } => row.subject = format!("{} m", radius.unwrap_or(64.)),
             Organize { folder, .. } => row.subject = folder.name.clone().or_else(|| folder.id.map(code)).unwrap_or_default(),
             Upload { spec, .. } => row.subject = spec.display_name().to_owned(),
+            Install { plan } => row.subject.clone_from(&plan.name),
             Rez { item: id, position } => {
                 row.subject = item(app, id);
                 row.info.push(xyz(*position))

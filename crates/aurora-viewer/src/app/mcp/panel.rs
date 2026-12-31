@@ -248,15 +248,181 @@ fn receipt(ui: &mut Ui, p: &Palette, r: &Report) {
         });
     }
 }
+fn build_title(status: &str) -> String {
+    match status {
+        "complete" => tr!("mcp-build-complete"),
+        "failed" => tr!("mcp-failed"),
+        "cancelled" => tr!("mcp-build-stopped"),
+        _ => tr!("mcp-build-active"),
+    }
+    .to_string()
+}
+
+fn build_image(ui: &mut Ui, texture: &egui::TextureHandle, max_height: f32) {
+    let size = texture.size_vec2();
+    let factor = (ui.available_width() / size.x).min(max_height / size.y).min(1.);
+    ui.image((texture.id(), size * factor));
+}
+
+fn interactive_receipt(ui: &mut Ui, p: &Palette, s: &Panel, r: &Report, b: &super::interactive::Build) {
+    ui.horizontal_wrapped(|ui| {
+        mark(ui, p, &r.status, 22.);
+        heading(ui, &r.name);
+        if r.demo {
+            ui.label(RichText::new(tr!("mcp-demo")).color(p.amber).size(12.));
+        }
+    });
+    line(
+        ui,
+        p,
+        build_title(&r.status),
+        b.progress.map(|v| format!("{v}%")).unwrap_or_else(|| code(r.job)),
+    );
+    if let Some(percent) = b.progress {
+        meter(ui, p, f32::from(percent) / 100.);
+    }
+    if !b.summary.is_empty() {
+        ui.label(RichText::new(&b.summary).strong());
+    } else if !r.phase.is_empty() {
+        ui.label(RichText::new(&r.phase).color(p.violet_pale));
+    }
+    if let Some(job) = s
+        .job
+        .as_ref()
+        .filter(|job| s.live.get(&job.session).is_some_and(|v| v.job == r.job))
+    {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(format!("{}  {}", job.activity.title(), job.activity.subject));
+        });
+    }
+    let preview = s.pictures.iter().find(|(id, _, _)| b.steps.iter().any(|e| e.id == *id));
+    card(p).inner_margin(10).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().interact_size.y = 17.;
+        ui.spacing_mut().item_spacing = vec2(22., 3.);
+        ui.columns(2, |col| {
+            let suffix = if b.objects_truncated { "+" } else { "" };
+            line(&mut col[0], p, tr!("mcp-build-actions"), b.actions.to_string());
+            line(&mut col[0], p, tr!("mcp-act-objects"), format!("{}{suffix}", b.objects.len()));
+            let stats = if preview.is_some() { 0 } else { 1 };
+            line(&mut col[stats], p, tr!("mcp-build-spent"), format!("L$ {}", b.spent));
+            line(&mut col[stats], p, tr!("mcp-act-errors"), b.failed.to_string());
+            if b.screenshots > 0 {
+                line(&mut col[0], p, tr!("mcp-build-images"), b.screenshots.to_string());
+            }
+            if let Some((_, _, texture)) = preview {
+                col[1].vertical_centered(|ui| build_image(ui, texture, 98.));
+            }
+        });
+        if b.reserved > b.spent {
+            line(ui, p, tr!("mcp-build-unconfirmed"), format!("L$ {}", b.reserved - b.spent));
+        }
+    });
+    if r.status != "running" {
+        caption(
+            ui,
+            p,
+            match r.saved {
+                Some(true) => tr!("mcp-saved"),
+                Some(false) => tr!("mcp-save-failed"),
+                None => tr!("mcp-saving"),
+            },
+        );
+    }
+    if !b.objects.is_empty() {
+        egui::CollapsingHeader::new(tr!("mcp-build-targets")).show(ui, |ui| {
+            for id in &b.objects {
+                if ui.link(id.to_string()).on_hover_text(tr!("mcp-copy-id")).clicked() {
+                    ui.ctx().copy_text(id.to_string());
+                }
+            }
+        });
+    }
+    let key = ui.make_persistent_id("visible-steps");
+    let count = ui.data(|d| d.get_temp::<usize>(key)).unwrap_or(30);
+    for step in b.steps.iter().take(count) {
+        ui.push_id(step.id, |ui| {
+            widgets::divider(ui, p);
+            let update = step.action == "update_build";
+            let title = if update {
+                tr!("mcp-build-update").to_string()
+            } else {
+                super::activity::title(&step.action)
+            };
+            let when = chrono::DateTime::from_timestamp_millis(step.at)
+                .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M:%S").to_string())
+                .unwrap_or_default();
+            ui.horizontal(|ui| {
+                mark(
+                    ui,
+                    p,
+                    if step.error.is_some() {
+                        "failed"
+                    } else if update {
+                        "running"
+                    } else {
+                        "complete"
+                    },
+                    14.,
+                );
+                ui.strong(title);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| caption(ui, p, when));
+            });
+            if !step.subject.is_empty() {
+                ui.label(RichText::new(&step.subject).color(p.violet_pale));
+            }
+            if !step.description.is_empty() {
+                if update {
+                    ui.label(&step.description);
+                } else {
+                    caption(ui, p, &step.description);
+                }
+            }
+            if let Some(error) = &step.error {
+                ui.colored_label(p.rose, error.replace('_', " "));
+            }
+            if !step.objects.is_empty() || step.screenshot.is_some() || step.screenshot_error.is_some() {
+                egui::CollapsingHeader::new(tr!("mcp-act-details")).show(ui, |ui| {
+                    for id in &step.objects {
+                        if ui.link(id.to_string()).on_hover_text(tr!("mcp-copy-id")).clicked() {
+                            ui.ctx().copy_text(id.to_string());
+                        }
+                    }
+                    if let Some([w, h]) = step.screenshot {
+                        caption(ui, p, format!("{}   {w} × {h}", tr!("mcp-act-screenshot")));
+                        if let Some((_, _, texture)) = s.pictures.iter().find(|(id, _, _)| *id == step.id) {
+                            build_image(ui, texture, 280.);
+                        }
+                    }
+                    if let Some(reason) = &step.screenshot_error {
+                        caption(ui, p, format!("{}   {}", tr!("mcp-act-screenshot"), reason.replace('_', " ")));
+                    }
+                });
+            }
+        });
+    }
+    if b.steps.len() > count && ui.button(tr!("mcp-build-more")).clicked() {
+        ui.data_mut(|d| d.insert_temp(key, count + 30));
+    } else if b.steps.len() <= count && b.omitted > 0 {
+        caption(ui, p, tr!("mcp-build-truncated"));
+    }
+}
+
 fn builds(ui: &mut Ui, p: &Palette, s: &mut Panel) {
+    let mut active: Vec<_> = s.live.values().chain(s.run.iter().map(|v| &v.report)).collect();
+    active.sort_by_key(|r| std::cmp::Reverse(r.started));
     if let Some(id) = s.selected {
-        if let Some(r) = s.run.iter().map(|v| &v.report).chain(&s.archive.rows).find(|r| r.job == id) {
-            ui.push_id(id, |ui| receipt(ui, p, r));
+        if let Some(r) = active.iter().copied().chain(&s.archive.rows).find(|r| r.job == id) {
+            ui.push_id(id, |ui| match &r.interactive {
+                Some(b) => interactive_receipt(ui, p, s, r, b),
+                None => receipt(ui, p, r),
+            });
             return;
         }
         s.selected = None;
     }
-    if s.run.is_none() && s.archive.rows.is_empty() {
+    if active.is_empty() && s.archive.rows.is_empty() {
         ui.add_space(38.);
         ui.vertical_centered(|ui| {
             heading(ui, tr!("mcp-no-builds"));
@@ -265,7 +431,7 @@ fn builds(ui: &mut Ui, p: &Palette, s: &mut Panel) {
         return;
     }
     heading(ui, tr!("mcp-receipts"));
-    for r in s.run.iter().map(|v| &v.report).chain(&s.archive.rows) {
+    for r in active.into_iter().chain(&s.archive.rows) {
         let when = chrono::DateTime::from_timestamp_millis(r.started)
             .map(|dt| dt.with_timezone(&chrono::Local).format("%d %b  %H:%M").to_string())
             .unwrap_or_default();
@@ -277,12 +443,29 @@ fn builds(ui: &mut Ui, p: &Palette, s: &mut Panel) {
                     ui.strong(&r.name);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| caption(ui, p, when));
                 });
-                line(
-                    ui,
-                    p,
-                    title(&r.status),
-                    r.land_impact.map(|v| format!("{v:.1} LI")).unwrap_or_else(|| code(r.job)),
-                );
+                if let Some(b) = &r.interactive {
+                    line(
+                        ui,
+                        p,
+                        build_title(&r.status),
+                        format!("{}  {}   ·   L$ {}", tr!("mcp-build-actions"), b.actions, b.spent),
+                    );
+                    if let Some(percent) = b.progress {
+                        meter(ui, p, f32::from(percent) / 100.);
+                    }
+                    let note = if b.summary.is_empty() { &r.phase } else { &b.summary };
+                    if !note.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(note).color(p.muted)).truncate())
+                            .on_hover_text(note);
+                    }
+                } else {
+                    line(
+                        ui,
+                        p,
+                        title(&r.status),
+                        r.land_impact.map(|v| format!("{v:.1} LI")).unwrap_or_else(|| code(r.job)),
+                    );
+                }
             })
             .response
             .rect;
@@ -443,7 +626,17 @@ impl App {
             self.settings.save();
         }
         if cancel {
-            self.mcp_cancel()
+            let active = self
+                .mcp
+                .live
+                .iter()
+                .find(|(_, r)| Some(r.job) == self.mcp.selected)
+                .map(|(id, r)| (*id, r.job));
+            if let Some((id, job)) = active {
+                self.mcp_close_build(id, job, super::interactive::Outcome::Cancelled, String::new());
+            } else {
+                self.mcp_cancel()
+            }
         }
         if stop {
             self.mcp_stop()
@@ -591,12 +784,24 @@ impl Panel {
                     } else if detail {
                         ui.horizontal(|ui| {
                             let running = s.run.as_ref().is_some_and(|r| Some(r.report.job) == s.selected);
-                            let width = if running {
+                            let tracking = s.live.iter().any(|(id, r)| {
+                                Some(r.job) == s.selected
+                                    && s.job.as_ref().is_none_or(|j| j.session != *id)
+                                    && s.run.as_ref().is_none_or(|j| j.session != *id)
+                            });
+                            let width = if running || tracking {
                                 (size.x - ui.spacing().item_spacing.x) * 0.5
                             } else {
                                 size.x
                             };
                             if running && widgets::danger_button_sized(ui, p, tr!("mcp-cancel").as_ref(), vec2(width, size.y)).clicked() {
+                                cancel = true;
+                            }
+                            if tracking
+                                && widgets::flat_button_sized(ui, p, tr!("mcp-build-end").as_ref(), vec2(width, size.y))
+                                    .on_hover_text(tr!("mcp-build-end-note"))
+                                    .clicked()
+                            {
                                 cancel = true;
                             }
                             if widgets::primary_button_sized(ui, p, tr!("mcp-back").as_ref(), vec2(width, size.y)).clicked() {

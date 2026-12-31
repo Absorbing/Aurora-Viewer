@@ -75,7 +75,8 @@ pub(super) struct Photo {
     lod: Option<f32>,
     start: Instant,
     pixels: Option<Receiver<Picture>>,
-    encoded: Option<Receiver<Value>>,
+    encoded: Option<Receiver<(Value, Option<egui::ColorImage>)>>,
+    pub(super) thumbnail: Option<egui::TextureHandle>,
 }
 
 impl Photo {
@@ -98,6 +99,7 @@ impl Photo {
             start: Instant::now(),
             pixels: None,
             encoded: None,
+            thumbnail: None,
         }
     }
 
@@ -130,7 +132,10 @@ impl Photo {
         }
         if let Some(rx) = &self.encoded {
             return match rx.try_recv() {
-                Ok(result) => Ok(Step::Finish(result)),
+                Ok((result, thumb)) => {
+                    self.thumbnail = thumb.map(|image| app.egui_ctx.load_texture("mcp-build", image, egui::TextureOptions::LINEAR));
+                    Ok(Step::Finish(result))
+                }
                 Err(TryRecvError::Empty) => Ok(Step::Wait),
                 Err(TryRecvError::Disconnected) => Err("png_failed".into()),
             };
@@ -140,6 +145,7 @@ impl Photo {
                 Ok((width, height, pixels)) => {
                     let midday = self.midday;
                     let lod = self.lod.unwrap_or(app.settings.lod_factor);
+                    let in_build = !app.mcp.live.is_empty();
                     let (tx, rx) = mpsc::channel();
                     self.encoded = Some(rx);
                     app.scene.jobs.execute(move || {
@@ -149,7 +155,20 @@ impl Photo {
                             .is_ok()
                         {
                             let data = base64::engine::general_purpose::STANDARD.encode(png);
-                            let _ = tx.send(json!({"ok":true,"width":width,"height":height,"midday":midday,"lod_factor":lod,"png":data}));
+                            let thumb = if in_build {
+                                image::RgbaImage::from_raw(width, height, pixels).map(|rgba| {
+                                    let side = width.max(height).max(384);
+                                    let (w, h) = (width * 384 / side, height * 384 / side);
+                                    let small = image::imageops::thumbnail(&rgba, w, h);
+                                    egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], small.as_raw())
+                                })
+                            } else {
+                                None
+                            };
+                            let _ = tx.send((
+                                json!({"ok":true,"width":width,"height":height,"midday":midday,"lod_factor":lod,"png":data}),
+                                thumb,
+                            ));
                         }
                     });
                 }
@@ -174,27 +193,35 @@ impl App {
             answer,
         };
         if !self.mcp_ready() {
-            preview.unavailable("not_ready_or_restricted");
+            self.mcp_picture_error(preview, "not_ready_or_restricted");
         } else if self.mcp.preview.is_some() || matches!(self.mcp.job.as_ref().map(|job| &job.work), Some(Work::Capture(_))) {
-            preview.unavailable("second_camera_busy");
+            self.mcp_picture_error(preview, "second_camera_busy");
         } else {
             self.mcp.preview = Some(Box::new(preview));
         }
     }
 
+    fn mcp_picture_error(&mut self, mut preview: Preview, reason: &str) {
+        self.mcp.picture(&preview.answer, &super::error(reason), &mut preview.photo);
+        preview.unavailable(reason);
+    }
+
     pub(super) fn mcp_preview_tick(&mut self) {
         let Some(mut preview) = self.mcp.preview.take() else { return };
         if !self.mcp_ready() || self.world.main_origin() != preview.region {
-            return preview.unavailable("world_changed_or_restricted");
+            return self.mcp_picture_error(*preview, "world_changed_or_restricted");
         }
         if preview.photo.start.elapsed() > Duration::from_secs(5) {
-            return preview.unavailable("preview_timeout");
+            return self.mcp_picture_error(*preview, "preview_timeout");
         }
         match preview.photo.poll(self) {
-            Ok(Step::Finish(image)) => preview.complete(image),
+            Ok(Step::Finish(image)) => {
+                self.mcp.picture(&preview.answer, &image, &mut preview.photo);
+                preview.complete(image);
+            }
             Ok(Step::Wait) => self.mcp.preview = Some(preview),
-            Err(reason) => preview.unavailable(&reason),
-            Ok(Step::Send(_)) => preview.unavailable("unexpected_capture_command"),
+            Err(reason) => self.mcp_picture_error(*preview, &reason),
+            Ok(Step::Send(_)) => self.mcp_picture_error(*preview, "unexpected_capture_command"),
         }
     }
 

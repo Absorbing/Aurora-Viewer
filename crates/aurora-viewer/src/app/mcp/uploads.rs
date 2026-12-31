@@ -162,9 +162,12 @@ impl Import {
 }
 
 impl Import {
-    pub(super) fn finish(&self, app: &mut App, result: &mut Value) {
+    pub(super) fn totals(&self, result: &mut Value) {
         result["spent"] = json!(self.queue.spent);
         result["reserved"] = json!(self.reserved);
+    }
+    pub(super) fn finish(&self, app: &mut App, result: &mut Value) {
+        self.totals(result);
         result["items"] = json!(self.items);
         result["weights"] = json!(self.weights);
         if !self.started

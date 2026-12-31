@@ -317,7 +317,11 @@ simulator's physics.
   Aurora remembers the folder for this avatar on this PC. Paired clients
   can see the path and list the files and subfolders with `aurora_status`.
   Clear the folder field to forget it and turn off imports.
-  Builds tracks each package through installation and shows the measured
+  Builds groups interactive work by project when a client calls
+  `aurora_begin_build`. Follow progress, errors, affected objects, upload
+  spending and temporary screenshots. The client can update progress and
+  finish with a summary. Each paired client tracks its own project.
+  Builds also tracks each package through installation and shows the measured
   land impact, inventory moves and setup scripts removed. Expand any row
   for coordinates and a copyable object ID. Saved reports reopen here.
   Activity shows what changed on each object. Paired clients can inspect
