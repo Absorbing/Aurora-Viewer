@@ -2,6 +2,7 @@
 //! calls may write, checks permissions at dispatch and owns the upload budget.
 mod activity;
 mod capture;
+mod folder;
 mod install;
 mod interact;
 mod objects;
@@ -18,7 +19,6 @@ use aurora_net::NetCommand;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -33,7 +33,10 @@ enum Surface {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
     Connect,
-    Status,
+    Status {
+        directory: Option<String>,
+        offset: Option<u32>,
+    },
     Folders {
         query: Option<String>,
         offset: Option<usize>,
@@ -167,7 +170,7 @@ impl Action {
     fn label(&self) -> &'static str {
         match self {
             Self::Connect => "connect",
-            Self::Status => "status",
+            Self::Status { .. } => "status",
             Self::Folders { .. } => "folders",
             Self::Organize { .. } => "organize",
             Self::Verify { .. } => "verify",
@@ -207,6 +210,7 @@ pub(super) struct Panel {
     server: Option<wire::Server>,
     port: u16,
     root: String,
+    folder_account: Option<Uuid>,
     limit: i32,
     remaining: i32,
     failed: bool,
@@ -215,6 +219,7 @@ pub(super) struct Panel {
     clients: Vec<Uuid>,
     pairing: Option<(Uuid, Instant)>,
     job: Option<Box<Job>>,
+    preview: Option<Box<capture::Preview>>,
     history: VecDeque<activity::Entry>,
     run: Option<install::Run>,
     archive: reports::Archive,
@@ -230,6 +235,7 @@ impl Default for Panel {
             server: None,
             port: 48762,
             root: String::new(),
+            folder_account: None,
             limit: 0,
             remaining: 0,
             failed: false,
@@ -238,6 +244,7 @@ impl Default for Panel {
             clients: Vec::new(),
             pairing: None,
             job: None,
+            preview: None,
             history: VecDeque::new(),
             run: None,
             archive: Default::default(),
@@ -250,7 +257,7 @@ impl Default for Panel {
 }
 
 struct Job {
-    reply: Option<Sender<Value>>,
+    reply: Option<wire::Reply>,
     method: &'static str,
     activity: activity::Entry,
     region: Option<(u32, u32)>,
@@ -296,8 +303,11 @@ impl Panel {
         self.clients.clear();
         self.pairing = None;
         self.agent = Uuid::nil();
+        if let Some(preview) = self.preview.take() {
+            preview.unavailable("stopped");
+        }
         if let Some(reply) = self.job.take().and_then(|job| job.reply) {
-            let _ = reply.send(error("stopped_check_world_and_inventory"));
+            let _ = reply.tx.send(error("stopped_check_world_and_inventory"));
         }
     }
 
@@ -355,6 +365,7 @@ impl App {
             self.mcp_stop();
             return;
         }
+        self.mcp_preview_tick();
         if self.mcp.pairing.is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(90)) {
             self.mcp.pairing = None;
         }
@@ -415,7 +426,7 @@ impl App {
                 self.mcp.history.push_front(job.activity);
                 self.mcp.history.truncate(100);
                 if let Some(reply) = job.reply {
-                    let _ = reply.send(result);
+                    self.mcp_answer(reply, result);
                 } else if let Some(run) = self.mcp.run.as_mut() {
                     match run.accept(job.method, &result) {
                         Ok(true) => self.mcp_finish_run(None),
@@ -444,47 +455,59 @@ impl App {
             reply,
         } = call;
         if received.elapsed() > Duration::from_secs(10) {
-            let _ = reply.send(error("stale_call"));
+            let _ = reply.tx.send(error("stale_call"));
             return;
         }
         if let Some(answer) = self.mcp.authorize(session, matches!(action, Action::Connect)) {
-            let _ = reply.send(answer);
+            if answer["paired"] == true {
+                self.mcp_answer(reply, answer);
+            } else {
+                let _ = reply.tx.send(answer);
+            }
             return;
         }
         let ready = self.mcp_ready();
         let busy = self.mcp.job.is_some() || self.mcp.run.is_some();
-        if matches!(action, Action::Status) {
-            let _ = reply.send(json!({
-                "ok":true, "demo":self.demo, "ready":ready, "busy":busy,"job":self.mcp.run.as_ref().map(|r|r.report.job),
-                "limit":self.mcp.limit, "remaining":self.mcp.remaining, "uploads":!self.mcp.root.is_empty(),
-                "position":ready.then(|| self.world.agent.position.to_array())
-            }));
+        if matches!(action, Action::Status { .. }) {
+            let folder = self.mcp.root.trim();
+            self.mcp_answer(
+                reply,
+                json!({
+                    "ok":true, "demo":self.demo, "ready":ready, "busy":busy,"job":self.mcp.run.as_ref().map(|r|r.report.job),
+                    "limit":self.mcp.limit, "remaining":self.mcp.remaining, "uploads":!folder.is_empty(),
+                    "import_folder":(!folder.is_empty()).then_some(folder),
+                    "position":ready.then(|| self.world.agent.position.to_array())
+                }),
+            );
             return;
         }
         if let Action::Cancel { job } = action {
             if self.mcp.run.as_ref().is_some_and(|r| r.session == session && r.report.job == job) {
                 self.mcp_cancel();
-                let _ = reply.send(json!({"ok":true,"cancelled":job,"check_world":true}));
+                self.mcp_answer(reply, json!({"ok":true,"cancelled":job,"check_world":true}));
             } else {
-                let _ = reply.send(error("unknown_job_or_wrong_session"));
+                self.mcp_answer(reply, error("unknown_job_or_wrong_session"));
             }
             return;
         }
         if let Action::Report { job } = action {
-            let _ = reply.send(if ready && !self.world.rlva.has("showinv") {
-                self.mcp.report(job)
-            } else {
-                error("not_ready_or_restricted")
-            });
+            self.mcp_answer(
+                reply,
+                if ready && !self.world.rlva.has("showinv") {
+                    self.mcp.report(job)
+                } else {
+                    error("not_ready_or_restricted")
+                },
+            );
             return;
         }
-        if !ready || busy {
-            let _ = reply.send(error(if ready { "busy" } else { "not_ready_or_restricted" }));
+        if !ready || busy || (self.mcp.preview.is_some() && matches!(action, Action::Screenshot { .. })) {
+            self.mcp_answer(reply, error(if ready { "busy" } else { "not_ready_or_restricted" }));
             return;
         }
         if let Action::Install { plan } = action {
             let result = self.mcp_install(*plan, session);
-            let _ = reply.send(result);
+            self.mcp_answer(reply, result);
             return;
         }
         self.mcp_begin(action, session, Some(reply));
@@ -509,7 +532,7 @@ impl App {
             }
         }
     }
-    fn mcp_begin(&mut self, action: Action, session: Uuid, reply: Option<Sender<Value>>) {
+    fn mcp_begin(&mut self, action: Action, session: Uuid, reply: Option<wire::Reply>) {
         let method = action.label();
         let activity = activity::Entry::begin(self, &action, session);
         let work = match action {
@@ -528,7 +551,7 @@ impl App {
                 if self.mcp.root.trim().is_empty() || max_cost.is_some_and(|n| n < 0) {
                     let reason = "set_import_folder_and_nonnegative_limit";
                     if let Some(reply) = reply {
-                        let _ = reply.send(error(reason));
+                        self.mcp_answer(reply, error(reason));
                     } else {
                         self.mcp_finish_run(Some(reason.into()));
                     }

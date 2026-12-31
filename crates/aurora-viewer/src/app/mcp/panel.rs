@@ -11,6 +11,10 @@ use crate::{
 use aurora_i18n::tr;
 use egui::{Align, Frame, Layout, RichText, Stroke, Ui, vec2};
 
+fn folder_field() -> egui::Id {
+    egui::Id::unique("mcp-import-folder")
+}
+
 fn card(p: &Palette) -> Frame {
     Frame::new()
         .fill(p.field)
@@ -302,6 +306,10 @@ fn session(ui: &mut Ui, p: &Palette, s: &mut Panel) {
                 caption(ui, p, tr!("mcp-match"));
             });
             caption(ui, p, tr!("mcp-act-notice"));
+            caption(ui, p, tr!("mcp-preview-notice"));
+            if !s.root.trim().is_empty() {
+                caption(ui, p, tr!("mcp-folder-access"));
+            }
             ui.add_space(6.);
             ui.horizontal(|ui| {
                 let size = vec2((ui.available_width() - ui.spacing().item_spacing.x) * 0.5, 32.);
@@ -370,6 +378,7 @@ fn session(ui: &mut Ui, p: &Palette, s: &mut Panel) {
                 let w = (ui.available_width() - 102.).max(80.);
                 ui.add(
                     egui::TextEdit::singleline(&mut s.root)
+                        .id(folder_field())
                         .desired_width(w)
                         .hint_text(tr!("mcp-no-folder")),
                 )
@@ -385,6 +394,7 @@ fn session(ui: &mut Ui, p: &Palette, s: &mut Panel) {
                     });
                 }
             });
+            caption(ui, p, tr!("mcp-folder-access"));
         }
         widgets::divider(ui, p);
         ui.horizontal(|ui| {
@@ -421,9 +431,17 @@ impl App {
             return;
         }
         let agent = self.world.agent_id;
+        let account = (!self.demo && !agent.is_nil()).then_some(agent);
+        self.mcp.restore_folder(account, &self.settings.mcp_import_folders);
         let ready = self.mcp_ready();
         let restricted = !ready || self.world.rlva.has("showinv");
         let (stop, cancel) = self.mcp.show(ctx, p, &mut self.panels.mcp, agent, ready, restricted);
+        // Commit a typed path on blur, close or Start, and a picked path when the chooser returns.
+        if (self.mcp.server.is_some() || !self.panels.mcp || !ctx.memory(|m| m.has_focus(folder_field())))
+            && self.mcp.remember_folder(&mut self.settings.mcp_import_folders)
+        {
+            self.settings.save();
+        }
         if cancel {
             self.mcp_cancel()
         }

@@ -314,13 +314,18 @@ simulator's physics.
 - **MCP control** under World lets a paired local client build while you
   continue using the viewer. Set an upload folder and a shared session
   budget, check the pairing code and stop access from the same window.
+  Aurora remembers the folder for this avatar on this PC. Paired clients
+  can see the path and list the files and subfolders with `aurora_status`.
+  Clear the folder field to forget it and turn off imports.
   Builds tracks each package through installation and shows the measured
   land impact, inventory moves and setup scripts removed. Expand any row
   for coordinates and a copyable object ID. Saved reports reopen here.
   Activity shows what changed on each object. Paired clients can inspect
   scripts across a linkset, rename task items, read permitted sources and
   owner messages, use object menus, sit, stand and send channel commands.
-  The capture can use midday lighting and a temporary level of detail.
+  Paired calls include a world image by default. Choose the view for one
+  call, including midday lighting and temporary level of detail, or skip
+  the image. The companion manages the temporary PNG files.
   See the [local MCP setup and tool reference](../scripts/AURORA_MCP.md).
 
 - **LiveMesh**: see your Blender or Maya mesh in the viewer while you edit it, with

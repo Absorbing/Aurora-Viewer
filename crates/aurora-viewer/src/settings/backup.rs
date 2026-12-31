@@ -62,6 +62,7 @@ const THIS_PC: &[&str] = &[
     "window_maximized",
     "cache_location",
     "chat_log_location",
+    "mcp_import_folders",
     "log_legacy_layout",
     "chat_log_accounts",
     "chat_log_legacy_default",
@@ -381,6 +382,7 @@ impl Settings {
         self.window_maximized = current.window_maximized;
         self.cache_location = current.cache_location.clone();
         self.chat_log_location = current.chat_log_location.clone();
+        self.mcp_import_folders.clone_from(&current.mcp_import_folders);
         self.log_legacy_layout = current.log_legacy_layout;
         self.chat_log_accounts = current.chat_log_accounts.clone();
         self.chat_log_legacy_default = current.chat_log_legacy_default.clone();
@@ -620,6 +622,23 @@ mod tests {
         assert_eq!(restored.hover_height_account, Some(account));
         assert!(restored.auto_hover_height);
         assert_eq!(restored.auto_hover_offset, -0.12);
+    }
+
+    #[test]
+    fn mcp_import_folder_survives_local_settings_but_never_moves_with_a_backup() {
+        let id = Uuid::from_u128(7);
+        let mut current = Settings::default();
+        current.mcp_import_folders.insert(id, "local-assets".into());
+        let saved = serde_json::to_vec(&current.to_saved()).unwrap();
+        let reopened: Settings = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(reopened.mcp_import_folders[&id], "local-assets");
+
+        let mut other = Settings::default();
+        other.mcp_import_folders.insert(id, "other-assets".into());
+        let bytes = Backup::new(&other, None).to_bytes().unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("other-assets"));
+        let restored = Backup::parse(&bytes).unwrap().settings(&reopened).unwrap();
+        assert_eq!(restored.mcp_import_folders[&id], "local-assets");
     }
 
     #[test]

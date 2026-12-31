@@ -867,6 +867,8 @@ pub struct Settings {
     pub texture_library: crate::ui::texture_library::Preferences,
     pub gestures: crate::ui::gestures::Settings,
     pub imports: crate::imports::Preferences,
+    /// Local folder selected in MCP control for each avatar. Never restore a listener or a client.
+    pub(crate) mcp_import_folders: std::collections::HashMap<uuid::Uuid, String>,
     pub ao: crate::ao::Settings,
     /// Requested position lock and options, independent for each avatar.
     pub bridge: std::collections::HashMap<uuid::Uuid, crate::world::bridge::Preferences>,
@@ -3141,6 +3143,7 @@ impl Default for Settings {
             appearance_camera_movement: true,
             bento_idle: false,
             imports: Default::default(),
+            mcp_import_folders: Default::default(),
             script_editor: Default::default(),
             username: String::new(),
             remember_username: true,

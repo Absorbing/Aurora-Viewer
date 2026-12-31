@@ -40,7 +40,9 @@ changing the configuration.
 
 1. In the world, open **World > MCP control**. Use the same port as the
    companion (default 48762). Enter an absolute path to a dedicated local
-   asset folder. Leave it empty to disable file imports.
+   asset folder. Aurora remembers the path for this avatar on this PC.
+   Clear the field to forget it and disable file imports. Restarting the
+   viewer still requires starting MCP and approving clients.
 2. Set the maximum L$ for all clients combined. Zero allows quotes and
    operations that cost nothing. Click **Start MCP**.
 3. Ask the client to call `aurora_connect`. Compare the eight characters
@@ -63,6 +65,70 @@ The Activity tab shows each running operation and the last 100 completed
 operations. Expand Details for object IDs, link names and individual costs
 where available. Script source, owner chat and outgoing command text stay
 out of this list. The content scrolls while the main controls stay in reach.
+
+## Find local assets
+
+After pairing, call `aurora_status` with no arguments. The response includes
+`import_folder` (the absolute path, or null), `files` and `folders`.
+Each call lists one directory. Names include all regular files, even ZIPs.
+Extract archives separately before requesting quotes. A client that needs
+to copy or extract files still needs permission from its host.
+
+For example, if `import_folder` is `C:\SL Assets` and `folders` includes
+`LN64`, call `aurora_status` with `{"directory":"LN64"}`. Use the returned
+path, such as `LN64/long nose.dae`, unchanged as the quote's `spec.path`.
+Paths use forward slashes and stay relative to the selected folder.
+To read beyond the first 100 entries, pass `next_offset` as `offset`
+with the same directory until it is null. Start over if files change.
+
+If the root is missing or unreadable, `uploads` is false and `import_error`
+explains the problem. A bad subfolder also returns `import_error`. An empty
+list with an error does not prove the directory is empty. Directory traversal
+and linked subfolders are refused. The listing returns names only.
+
+## Include a picture with a tool call
+
+The companion requests a world-only PNG with each paired tool call. It
+uses the current camera position and direction at 960 × 540 by default.
+Your own camera stays in place. The screenshot excludes viewer controls,
+chat panels and HUDs. A pending or denied pairing returns no picture.
+The standalone `aurora_screenshot` takes just its requested picture.
+
+For a different angle, include a `screenshot` object in the same arguments
+as the operation. For example, call `aurora_inspect` with the prim UUID
+and camera coordinates for your build in region metres.
+
+```json
+{
+  "object": "12345678-1234-1234-1234-123456789abc",
+  "screenshot": {
+    "eye": [128, 118, 26],
+    "target": [128, 125, 25],
+    "width": 1280,
+    "height": 720,
+    "fov_degrees": 50,
+    "midday": true,
+    "lod_factor": 3
+  }
+}
+```
+
+You can also supply just a target to look at from the current camera
+position. These options apply to one image. Use `"screenshot": false`
+to omit the preview, for example when polling a report.
+
+The image is taken when the call returns. A submission or a running
+installation can still have outstanding simulator updates. Check the
+result and request a later report when confirmation matters. If capture
+is restricted or busy, `screenshot_error` describes the missing image.
+Never repeat a write to recover a picture.
+
+Clients receive the image inline. The companion also returns
+`screenshot_path` in its own temporary directory, outside the import
+folder. It keeps the latest 50 PNGs, expires files older than an hour
+on subsequent calls and removes the directory at normal shutdown.
+An interrupted process can leave files for the OS to clean up. If saving
+fails, `screenshot_file_error` accompanies the inline image.
 
 ## Creator workflow
 

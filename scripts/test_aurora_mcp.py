@@ -1,4 +1,5 @@
 """Exercise the actual stdio process with a loopback viewer double. No SL login."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -11,12 +12,75 @@ from unittest.mock import patch
 
 import aurora_mcp as mcp
 
+PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2DwAAAAASUVORK5CYII="
+
 
 def rpc(method, params=None, ident=1):
     return {"jsonrpc": "2.0", "id": ident, "method": method, "params": params or {}}
 
 
 class Protocol(unittest.TestCase):
+    def test_screenshot_options_rejected_before_dispatching_a_write(self):
+        with patch.object(mcp, "exchange") as ex:
+            for bad in [None, 0, {"path": "elsewhere"}, {"eye": [0, 0]}, {"height": True},
+                        {"target": [0, 1, float("nan")]}, {"eye": [1, 1, 1], "target": [1, 1, 1]},
+                        {"width": 2560, "height": 2560}, {"midday": "yes"}, {"lod_factor": 8}]:
+                with self.assertRaises(ValueError):
+                    mcp.call("aurora_upload", {"spec": {}, "max_cost": 0, "screenshot": bad})
+            ex.assert_not_called()
+
+    def test_temp_previews_expire_without_touching_other_files(self):
+        cache = mcp.Pictures()
+        try:
+            with patch.object(mcp.time, "monotonic", return_value=1):
+                first = Path(cache.save(PNG))
+                self.assertEqual(first.read_bytes(), base64.b64decode(PNG))
+                other = first.parent / "unrelated.png"
+                other.write_bytes(b"test")
+                for _ in range(50):
+                    cache.save(PNG)
+                self.assertEqual(len(cache.paths), 50)
+                self.assertFalse(first.exists())
+            with patch.object(mcp.time, "monotonic", return_value=3602):
+                cache.expire()
+                self.assertEqual(list(first.parent.iterdir()), [other])
+        finally:
+            if cache.folder:
+                cache.folder.cleanup()
+
+    def test_capture_or_disk_error_never_retries_or_replaces_a_write_result(self):
+        args = {"spec": {}, "max_cost": 0}
+        with patch.object(mcp, "exchange", return_value={"ok": True, "item": "asset", "png": PNG}) as ex:
+            with patch.object(mcp.PICTURES, "save", side_effect=PermissionError):
+                out = mcp.call("aurora_upload", args)
+            ex.assert_called_once()
+            self.assertFalse(out["isError"])
+            self.assertEqual(json.loads(out["content"][0]["text"])["item"], "asset")
+            self.assertEqual(out["content"][1]["data"], PNG)
+        with patch.object(mcp, "exchange", return_value={"ok": True, "item": "asset", "screenshot_error": "busy"}) as ex:
+            out = mcp.call("aurora_upload", args)
+            ex.assert_called_once()
+            self.assertFalse(out["isError"])
+            self.assertEqual(len(out["content"]), 1)
+
+    def test_import_directory_and_page_are_relative_to_the_paired_viewer(self):
+        reply = dict(ok=True, uploads=True, import_folder=r"C:\SL Assets", files=["LN64/long nose.dae"],
+                     folders=["LN64/textures"], next_offset=None, remaining=0)
+        with patch.object(mcp, "exchange", return_value=reply) as ex:
+            args = {"directory": "LN64", "offset": 100}
+            result = mcp.call("aurora_status", args)
+            self.assertEqual(json.loads(result["content"][0]["text"]), reply)
+            ex.assert_called_once_with(dict(type="status", **args))
+
+    def test_status_never_accepts_a_new_root_or_parent(self):
+        with patch.object(mcp, "exchange") as ex:
+            for args in [{"directory": d} for d in ["/", "..", "files/../secret", "C:/", r"\\host\share",
+                                                    "a//b", "a/.", False, "x"*4097]] + [
+                    {"import_folder": "x"}, {"offset": -1}, {"offset": True}, {"offset": 2**32}]:
+                with self.assertRaises(ValueError):
+                    mcp.call("aurora_status", args)
+            ex.assert_not_called()
+
     def test_duplicate_script_names_need_explicit_ids_and_expected_name(self):
         args = dict(object="prim", item="task", name="New Script", new_name="Drive")
         with patch.object(mcp, "exchange", return_value={"ok": True}) as ex:
@@ -67,10 +131,10 @@ class Protocol(unittest.TestCase):
     def test_stdio(self):
         client = Path(__file__).with_name("aurora_mcp.py")
         calls = []
-        replies = [{"ok": True, "pending": True}, {"ok": True, "remaining": 50},
+        replies = [{"ok": True, "pending": True}, {"ok": True, "remaining": 50, "png": PNG},
                    {"ok": True, "cost": 15}, {"ok": False, "error": "budget_exceeded"},
                    {"ok": False, "compiled": False, "errors": ["(5, 9) : ERROR"]},
-                   {"ok": True, "png": "aW1hZ2U="}]
+                   {"ok": True, "png": PNG}]
 
         def serve():
             for reply in replies:
@@ -89,9 +153,10 @@ class Protocol(unittest.TestCase):
                         {"jsonrpc": "2.0", "method": "notifications/initialized"},
                         rpc("tools/list", ident="two")]
             spec = {"path": "Test_HIGH.dae", "kind": "mesh", "physics": "Test_PHYSICS.dae"}
+            view = {"eye": [1, 2, 4], "target": [2, 1, 3], "midday": True, "lod_factor": 3}
             for method, args in [
-                ("connect", {}), ("status", {}), ("quote", {"spec": spec}),
-                ("upload", {"spec": spec, "max_cost": 10}),
+                ("connect", {}), ("status", {}), ("quote", {"spec": spec, "screenshot": False}),
+                ("upload", {"spec": spec, "max_cost": 10, "screenshot": view}),
                 ("script", {"name": "Test", "source": "bad", "object": "01234567-0000-0000-0000-000000000000"}),
                 ("screenshot", {"eye": [2, 1, 4], "target": [1, 2, 3]})
             ]:
@@ -110,12 +175,21 @@ class Protocol(unittest.TestCase):
         self.assertEqual(len({c["session"] for c in calls}), 1)
         self.assertNotIn(calls[0]["session"].encode(), p.stdout)
         self.assertEqual(json.loads(results[2]["result"]["content"][0]["text"])["pairing_code"], calls[0]["session"][:8])
+        self.assertEqual(len(results[2]["result"]["content"]), 1)
+        self.assertEqual(calls[1]["screenshot"], {})
+        self.assertEqual(results[3]["result"]["content"][1]["data"], PNG)
+        self.assertTrue(json.loads(results[3]["result"]["content"][0]["text"])["screenshot_path"].endswith(".png"))
+        self.assertNotIn("screenshot", calls[2])
+        self.assertEqual(calls[3]["screenshot"], view)
+        self.assertNotIn("screenshot", calls[3]["action"])
+        self.assertNotIn("screenshot", calls[5])
+        self.assertEqual(len(calls), 6)
         self.assertEqual(calls[2]["action"], dict(type="upload", spec=spec))
         self.assertEqual(calls[3]["action"]["max_cost"], 10)
         self.assertTrue(results[5]["result"]["isError"])
         self.assertTrue(results[6]["result"]["isError"])
         self.assertIn("(5, 9)", results[6]["result"]["content"][0]["text"])
-        self.assertEqual(results[7]["result"]["content"][1], {"type": "image", "mimeType": "image/png", "data": "aW1hZ2U="})
+        self.assertEqual(results[7]["result"]["content"][1], {"type": "image", "mimeType": "image/png", "data": PNG})
         self.assertEqual(results[-1]["error"]["code"], -32700)
 
     def test_cannot_bypass_quote_or_invent_tools(self):

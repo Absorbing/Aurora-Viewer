@@ -16,13 +16,19 @@ use uuid::Uuid;
 struct Envelope {
     session: Uuid,
     action: Action,
+    screenshot: Option<super::capture::View>,
+}
+
+pub(super) struct Reply {
+    pub tx: Sender<Value>,
+    pub screenshot: Option<super::capture::View>,
 }
 
 pub(super) struct Call {
     pub received: std::time::Instant,
     pub session: Uuid,
     pub action: Action,
-    pub reply: Sender<Value>,
+    pub reply: Reply,
 }
 
 pub(super) struct Server {
@@ -51,10 +57,10 @@ impl Server {
                         if !addr.ip().is_loopback() || active.load(Ordering::Relaxed) >= 8 {
                             continue;
                         }
-                        let (tx, ctx, count) = (tx.clone(), ctx.clone(), active.clone());
+                        let (tx, ctx, count, stopped) = (tx.clone(), ctx.clone(), active.clone(), closed.clone());
                         active.fetch_add(1, Ordering::Relaxed);
                         let worker = std::thread::Builder::new().name("mcp-call".into()).spawn(move || {
-                            let _ = serve(socket, tx, ctx);
+                            let _ = serve(socket, tx, ctx, &stopped);
                             count.fetch_sub(1, Ordering::Relaxed);
                         });
                         if worker.is_err() {
@@ -70,7 +76,7 @@ impl Server {
     }
 }
 
-fn serve(mut socket: TcpStream, tx: mpsc::SyncSender<Call>, ctx: egui::Context) -> std::io::Result<()> {
+fn serve(mut socket: TcpStream, tx: mpsc::SyncSender<Call>, ctx: egui::Context, stopped: &AtomicBool) -> std::io::Result<()> {
     socket.set_nonblocking(false)?;
     socket.set_read_timeout(Some(Duration::from_secs(4)))?;
     socket.set_write_timeout(Some(Duration::from_secs(8)))?;
@@ -79,24 +85,51 @@ fn serve(mut socket: TcpStream, tx: mpsc::SyncSender<Call>, ctx: egui::Context) 
     if line.last() != Some(&b'\n') {
         return Ok(());
     }
-    let result = if let Ok(Envelope { session, action }) = serde_json::from_slice(&line)
+    let result = if let Ok(Envelope {
+        session,
+        action,
+        screenshot,
+    }) = serde_json::from_slice(&line)
         && !session.is_nil()
     {
         let (reply, rx) = mpsc::channel();
+        let screenshot = if matches!(action, Action::Screenshot { .. }) {
+            None
+        } else {
+            screenshot
+        };
+        let listing = match &action {
+            Action::Status { directory, offset } => Some((directory.clone().unwrap_or_default(), offset.unwrap_or_default())),
+            _ => None,
+        };
         if tx
             .try_send(Call {
                 received: std::time::Instant::now(),
                 session,
                 action,
-                reply,
+                reply: Reply { tx: reply, screenshot },
             })
             .is_err()
         {
             error("viewer_busy")
         } else {
             ctx.request_repaint();
-            rx.recv_timeout(Duration::from_secs(125))
-                .unwrap_or_else(|_| error("stopped_or_timed_out_check_world"))
+            let mut answer = rx
+                .recv_timeout(Duration::from_secs(125))
+                .unwrap_or_else(|_| error("stopped_or_timed_out_check_world"));
+            // Only the viewer can supply the selected directory, after pairing.
+            // Enumerate on this bounded socket worker, never on the frame thread.
+            if let Some((directory, offset)) = listing
+                && answer["ok"] == true
+            {
+                if !stopped.load(Ordering::Acquire) {
+                    super::folder::add_listing(&mut answer, &directory, offset);
+                }
+                if stopped.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+            }
+            answer
         }
     } else {
         error("invalid_request")
@@ -117,7 +150,7 @@ mod tests {
         client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let (socket, _) = listener.accept().unwrap();
         let (tx, rx) = mpsc::sync_channel(1);
-        let worker = std::thread::spawn(move || serve(socket, tx, egui::Context::default()));
+        let worker = std::thread::spawn(move || serve(socket, tx, egui::Context::default(), &AtomicBool::new(false)));
         let session = Uuid::new_v4();
         writeln!(
             client,
@@ -127,12 +160,20 @@ mod tests {
         .unwrap();
         let call = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(call.session, session);
-        assert!(matches!(call.action, Action::Status));
-        call.reply.send(json!({"ok":true,"remaining":17})).unwrap();
+        assert!(matches!(
+            call.action,
+            Action::Status {
+                directory: None,
+                offset: None
+            }
+        ));
+        assert!(call.reply.screenshot.is_none());
+        call.reply.tx.send(json!({"ok":true,"remaining":17})).unwrap();
         let mut line = String::new();
         BufReader::new(client).read_line(&mut line).unwrap();
         let result: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(result["remaining"], 17);
+        assert_eq!(result["files"], json!([]));
         worker.join().unwrap().unwrap();
     }
 }

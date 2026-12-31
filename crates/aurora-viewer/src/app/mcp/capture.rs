@@ -1,13 +1,70 @@
 //! Borrow only an idle second view. A dropped frame can be retried, but
 //! the main camera, the HUD and the user's photo queue are never touched.
-use super::{App, Step, Work};
+use super::{App, Step, Work, wire};
 use aurora_render::second_view::{Picture, SecondViewJob};
 use base64::Engine as _;
 use glam::Vec3;
 use image::ImageEncoder as _;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct View {
+    eye: Option<[f32; 3]>,
+    target: Option<[f32; 3]>,
+    width: Option<u32>,
+    height: Option<u32>,
+    fov_degrees: Option<f32>,
+    midday: Option<bool>,
+    lod_factor: Option<f32>,
+}
+
+impl View {
+    fn photo(self, eye: Vec3, forward: Vec3, fov: f32) -> Photo {
+        let eye = self.eye.map_or(eye, Vec3::from_array);
+        Photo::new(
+            eye.to_array(),
+            self.target.unwrap_or_else(|| (eye + forward).to_array()),
+            Some(self.width.unwrap_or(960)),
+            Some(self.height.unwrap_or(540)),
+            Some(self.fov_degrees.unwrap_or_else(|| fov.to_degrees().clamp(15., 110.))),
+            self.midday.unwrap_or(false),
+            self.lod_factor,
+        )
+    }
+}
+
+// Retain the actual operation's response until its optional frame arrives.
+// A failed picture must never turn a completed write into a failed call.
+pub(super) struct Preview {
+    photo: Photo,
+    region: Option<(u32, u32)>,
+    tx: mpsc::Sender<Value>,
+    answer: Value,
+}
+
+impl Preview {
+    pub(super) fn unavailable(mut self, reason: &str) {
+        self.answer["screenshot_error"] = json!(reason);
+        let _ = self.tx.send(self.answer);
+    }
+
+    fn complete(mut self, mut image: Value) {
+        if image["ok"] != true || !image["png"].is_string() {
+            return self.unavailable("png_failed");
+        }
+        self.answer["png"] = image["png"].take();
+        self.answer["screenshot"] = json!({
+            "eye": self.photo.eye.to_array(), "target": self.photo.target.to_array(),
+            "width": image["width"], "height": image["height"], "fov_degrees": self.photo.fov,
+            "midday": image["midday"], "lod_factor": image["lod_factor"],
+        });
+        let _ = self.tx.send(self.answer);
+    }
+}
 
 pub(super) struct Photo {
     eye: Vec3,
@@ -105,9 +162,46 @@ impl Photo {
 }
 
 impl App {
+    pub(super) fn mcp_answer(&mut self, reply: wire::Reply, answer: Value) {
+        let Some(view) = reply.screenshot else {
+            let _ = reply.tx.send(answer);
+            return;
+        };
+        let preview = Preview {
+            photo: view.photo(self.camera.position, self.camera.forward(), self.camera.fov_y),
+            region: self.world.main_origin(),
+            tx: reply.tx,
+            answer,
+        };
+        if !self.mcp_ready() {
+            preview.unavailable("not_ready_or_restricted");
+        } else if self.mcp.preview.is_some() || matches!(self.mcp.job.as_ref().map(|job| &job.work), Some(Work::Capture(_))) {
+            preview.unavailable("second_camera_busy");
+        } else {
+            self.mcp.preview = Some(Box::new(preview));
+        }
+    }
+
+    pub(super) fn mcp_preview_tick(&mut self) {
+        let Some(mut preview) = self.mcp.preview.take() else { return };
+        if !self.mcp_ready() || self.world.main_origin() != preview.region {
+            return preview.unavailable("world_changed_or_restricted");
+        }
+        if preview.photo.start.elapsed() > Duration::from_secs(5) {
+            return preview.unavailable("preview_timeout");
+        }
+        match preview.photo.poll(self) {
+            Ok(Step::Finish(image)) => preview.complete(image),
+            Ok(Step::Wait) => self.mcp.preview = Some(preview),
+            Err(reason) => preview.unavailable(&reason),
+            Ok(Step::Send(_)) => preview.unavailable("unexpected_capture_command"),
+        }
+    }
+
     pub(in crate::app) fn mcp_lod(&self) -> Option<f32> {
-        let Work::Capture(photo) = &self.mcp.job.as_ref()?.work else {
-            return None;
+        let photo = match self.mcp.job.as_ref().map(|job| &job.work) {
+            Some(Work::Capture(photo)) => photo,
+            _ => &self.mcp.preview.as_ref()?.photo,
         };
         photo.lod.filter(|_| photo.valid() && photo.encoded.is_none() && self.mcp_ready())
     }
@@ -116,8 +210,9 @@ impl App {
         if !self.mcp_ready() {
             return None;
         }
-        let Work::Capture(photo) = &mut self.mcp.job.as_mut()?.work else {
-            return None;
+        let photo = match self.mcp.job.as_mut().map(|job| &mut job.work) {
+            Some(Work::Capture(photo)) => photo,
+            _ => &mut self.mcp.preview.as_mut()?.photo,
         };
         if photo.pixels.is_some() || photo.encoded.is_some() || !photo.valid() || (photo.midday && self.world.rlva.has("setenv")) {
             return None;
@@ -174,6 +269,45 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn per_call_views_inherit_the_camera_or_use_explicit_region_coordinates() {
+        let current = View::default().photo(Vec3::Y, Vec3::X, 1.);
+        assert_eq!(current.eye, Vec3::Y);
+        assert_eq!(current.target, Vec3::Y + Vec3::X);
+        assert_eq!(current.size, [960, 540]);
+        let view: View = serde_json::from_value(json!({
+            "eye":[1,2,3], "target":[3,2,1], "midday":true, "lod_factor":3, "width":640, "height":360,
+        }))
+        .unwrap();
+        let custom = view.photo(Vec3::ZERO, Vec3::X, 1.);
+        assert_eq!(custom.eye.to_array(), [1., 2., 3.]);
+        assert_eq!(custom.target.to_array(), [3., 2., 1.]);
+        assert_eq!(custom.size, [640, 360]);
+        assert!(custom.valid() && custom.midday);
+        assert_eq!(custom.lod, Some(3.));
+    }
+
+    #[test]
+    fn preview_result_preserves_the_action_even_on_failure() {
+        let (tx, rx) = mpsc::channel();
+        let preview = |ok| Preview {
+            photo: View::default().photo(Vec3::ZERO, Vec3::X, 1.),
+            region: None,
+            tx: tx.clone(),
+            answer: json!({"ok":ok,"cost":15}),
+        };
+        preview(true).unavailable("second_camera_busy");
+        assert_eq!(
+            rx.recv().unwrap(),
+            json!({"ok":true,"cost":15,"screenshot_error":"second_camera_busy"})
+        );
+        preview(false).complete(json!({"ok":true,"png":"image","width":960,"height":540}));
+        let result = rx.recv().unwrap();
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["png"], "image");
+        assert_eq!(result["screenshot"]["width"], 960);
+    }
 
     #[test]
     fn camera_rejects_degenerate_or_oversized_requests() {
