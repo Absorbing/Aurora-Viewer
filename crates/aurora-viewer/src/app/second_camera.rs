@@ -64,6 +64,7 @@ impl App {
         };
         let shot = self.second_camera.follow(&subject, picture.aspect, dt);
         self.second_camera_job = Some(aurora_render::second_view::SecondViewJob {
+            lighting: None,
             readback: None,
             view: shot.view(),
             proj: shot.proj(picture.aspect),

@@ -1,7 +1,9 @@
 //! Local MCP control of a running viewer. The viewer alone decides which
 //! calls may write, checks permissions at dispatch and owns the upload budget.
+mod activity;
 mod capture;
 mod install;
+mod interact;
 mod objects;
 mod operations;
 mod panel;
@@ -69,6 +71,46 @@ enum Action {
     ScriptErrors {
         object: Uuid,
     },
+    ScriptOutput {
+        object: Uuid,
+        after_ms: Option<u64>,
+    },
+    FindScripts {
+        object: Uuid,
+        offset: Option<usize>,
+    },
+    ScriptSource {
+        object: Uuid,
+        item: Uuid,
+    },
+    RenameContent {
+        object: Uuid,
+        item: Uuid,
+        name: String,
+        new_name: String,
+    },
+    Touch {
+        object: Uuid,
+    },
+    Sit {
+        object: Uuid,
+    },
+    Stand {
+        object: Uuid,
+    },
+    Chat {
+        channel: i32,
+        message: String,
+    },
+    Dialogs {
+        object: Uuid,
+    },
+    DialogReply {
+        object: Uuid,
+        dialog: u64,
+        index: usize,
+        label: String,
+    },
     Nearby {
         radius: Option<f32>,
         offset: Option<usize>,
@@ -116,6 +158,8 @@ enum Action {
         width: Option<u32>,
         height: Option<u32>,
         fov_degrees: Option<f32>,
+        midday: Option<bool>,
+        lod_factor: Option<f32>,
     },
 }
 
@@ -134,6 +178,16 @@ impl Action {
             Self::ConfirmRez { .. } => "confirm_rez",
             Self::Contents { .. } => "contents",
             Self::ScriptErrors { .. } => "script_errors",
+            Self::ScriptOutput { .. } => "script_output",
+            Self::ScriptSource { .. } => "script_source",
+            Self::FindScripts { .. } => "find_scripts",
+            Self::RenameContent { .. } => "rename_content",
+            Self::Touch { .. } => "touch",
+            Self::Sit { .. } => "sit",
+            Self::Stand { .. } => "stand",
+            Self::Chat { .. } => "chat",
+            Self::Dialogs { .. } => "dialogs",
+            Self::DialogReply { .. } => "dialog_reply",
             Self::Nearby { .. } => "nearby",
             Self::Inventory { .. } => "inventory",
             Self::Upload { max_cost: None, .. } => "quote",
@@ -161,7 +215,7 @@ pub(super) struct Panel {
     clients: Vec<Uuid>,
     pairing: Option<(Uuid, Instant)>,
     job: Option<Box<Job>>,
-    history: VecDeque<String>,
+    history: VecDeque<activity::Entry>,
     run: Option<install::Run>,
     archive: reports::Archive,
     tab: usize,
@@ -198,7 +252,7 @@ impl Default for Panel {
 struct Job {
     reply: Option<Sender<Value>>,
     method: &'static str,
-    session: Uuid,
+    activity: activity::Entry,
     region: Option<(u32, u32)>,
     began: Instant,
     work: Work,
@@ -206,11 +260,12 @@ struct Job {
 
 enum Work {
     Sort(Box<operations::Sort>),
-    Remove(operations::Remove),
+    ContentsChange(operations::ContentsChange),
     Verify(operations::Verify),
     Confirm(install::Confirm),
     Import(Box<uploads::Import>),
     Script(scripts::Script),
+    Search(Box<scripts::Search>),
     Object(objects::Edit),
     Capture(capture::Photo),
 }
@@ -236,12 +291,6 @@ fn code(session: Uuid) -> String {
 }
 
 impl Panel {
-    fn record(&mut self, session: Uuid, method: &str, result: &Value) {
-        let state = if result["ok"] == true { "ok" } else { "failed" };
-        self.history.push_front(format!("{}   {method}   {state}", code(session)));
-        self.history.truncate(30);
-    }
-
     fn stop(&mut self) {
         self.server = None;
         self.clients.clear();
@@ -341,11 +390,12 @@ impl App {
             match &mut job.work {
                 Work::Verify(v) => v.poll(self),
                 Work::Confirm(v) => v.poll(self),
-                Work::Remove(v) => v.poll(self),
+                Work::ContentsChange(v) => v.poll(self),
                 Work::Sort(v) => v.poll(self),
                 Work::Import(task) => task.poll(self, &mut remaining),
                 Work::Object(edit) => edit.poll(self),
                 Work::Script(script) => script.poll(self),
+                Work::Search(search) => search.poll(self),
                 Work::Capture(photo) => photo.poll(self),
             }
             .unwrap_or_else(|reason| Step::Finish(error(&reason)))
@@ -361,7 +411,9 @@ impl App {
                 }
                 result["demo"] = json!(self.demo);
                 result["remaining"] = json!(remaining);
-                self.mcp.record(job.session, job.method, &result);
+                job.activity.finish(self, &result);
+                self.mcp.history.push_front(job.activity);
+                self.mcp.history.truncate(100);
                 if let Some(reply) = job.reply {
                     let _ = reply.send(result);
                 } else if let Some(run) = self.mcp.run.as_mut() {
@@ -459,10 +511,18 @@ impl App {
     }
     fn mcp_begin(&mut self, action: Action, session: Uuid, reply: Option<Sender<Value>>) {
         let method = action.label();
+        let activity = activity::Entry::begin(self, &action, session);
         let work = match action {
             Action::Verify { targets } => Work::Verify(operations::Verify::new(targets)),
+            Action::FindScripts { object, offset } => Work::Search(Box::new(scripts::Search::new(object, offset.unwrap_or(0)))),
             Action::Organize { items, folder } => Work::Sort(Box::new(operations::Sort::new(items, folder))),
-            Action::RemoveScript { object, item, name } => Work::Remove(operations::Remove::new(object, item, name)),
+            Action::RemoveScript { object, item, name } => Work::ContentsChange(operations::ContentsChange::new(object, item, name, None)),
+            Action::RenameContent {
+                object,
+                item,
+                name,
+                new_name,
+            } => Work::ContentsChange(operations::ContentsChange::new(object, item, name, Some(new_name))),
             Action::ConfirmRez { object, item } => Work::Confirm(install::Confirm { object, item, asked: None }),
             Action::Upload { spec, max_cost } => {
                 if self.mcp.root.trim().is_empty() || max_cost.is_some_and(|n| n < 0) {
@@ -477,6 +537,7 @@ impl App {
                 Work::Import(Box::new(uploads::Import::new(self, spec, max_cost)))
             }
             Action::Contents { object, offset } => Work::Script(scripts::Script::list(object, offset.unwrap_or(0))),
+            Action::ScriptSource { object, item } => Work::Script(scripts::Script::read(object, item)),
             Action::Script {
                 object,
                 name,
@@ -489,13 +550,23 @@ impl App {
                 width,
                 height,
                 fov_degrees,
-            } => Work::Capture(capture::Photo::new(eye, target, width, height, fov_degrees)),
+                midday,
+                lod_factor,
+            } => Work::Capture(capture::Photo::new(
+                eye,
+                target,
+                width,
+                height,
+                fov_degrees,
+                midday.unwrap_or(false),
+                lod_factor,
+            )),
             other => Work::Object(objects::Edit::new(other)),
         };
         self.mcp.job = Some(Box::new(Job {
             reply,
             method,
-            session,
+            activity,
             work,
             region: self.world.main_origin(),
             began: Instant::now(),

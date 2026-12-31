@@ -2870,7 +2870,7 @@ remain in progress.
 The opt-in local MCP panel lives in `app/mcp.rs` and `app/mcp/panel.rs`.
 `app/mcp/install.rs` turns a package manifest into a queue of individual
 operations. It checks the source item of a new root before making edits.
-`operations.rs` checks task inventory before and after script removal,
+`operations.rs` checks task inventory before and after renames and script removal,
 matches folder edits by request ID and matches fresh GetObjectCost replies
 by capability tag. The final pass measures all distinct world roots together.
 `reports.rs` stores one receipt per run, scoped by account, inventory root
@@ -2885,7 +2885,14 @@ script editors. It uses separate build state and the normal material reply
 table. `scripts.rs` creates stopped task items and observes compile and run
 replies. `uploads.rs` uses its own Imports queue and correlates receipts by
 request. `imports/mcp.rs` confines local file reads to the chosen folder.
+`activity.rs` builds bounded display summaries without storing raw calls.
+`interact.rs` checks object and channel permissions for touch, seating,
+chat commands and script menus. Owner output uses filtered live object lines.
+The script search pages through task inventories. Script loads use the
+editor's permission checks and correlate both the request and the target.
 `capture.rs` requests a one-shot readback from the idle second view.
+Its optional light applies to the cloned frame parameters. Geometry LOD is
+shared during capture and returns to the user's preference afterwards.
 The render thread submits the copy, a mapping callback sends the pixels
 and a scene worker encodes the PNG.
 

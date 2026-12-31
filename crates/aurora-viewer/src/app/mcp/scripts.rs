@@ -16,12 +16,115 @@ pub(super) struct Script {
     item: Option<Uuid>,
     stage: Stage,
     list_offset: Option<usize>,
+    reading: bool,
+}
+
+// Read the scripts of a page of prims, never the agent's inventory or
+// other people's attachments. A missing reply is not an empty prim.
+pub(super) struct Search {
+    object: Uuid,
+    offset: usize,
+    members: Vec<Uuid>,
+    next: usize,
+    pending: Vec<(usize, u64, Instant)>,
+    missing: Vec<Uuid>,
+    items: Vec<Value>,
+}
+impl Search {
+    pub(super) fn new(object: Uuid, offset: usize) -> Self {
+        Self {
+            object,
+            offset,
+            members: Vec::new(),
+            next: offset,
+            pending: Vec::new(),
+            missing: Vec::new(),
+            items: Vec::new(),
+        }
+    }
+    pub(super) fn poll(&mut self, app: &App) -> Result<Step, String> {
+        let w = &app.world;
+        if w.rlva.has("showinv") {
+            return Err("inventory_query_refused".into());
+        }
+        let idx = objects::editable(app, self.object)?;
+        let members: Vec<_> = crate::build::family(w, crate::build::root_of(w, idx))
+            .into_iter()
+            .filter_map(|i| w.objects.get(i))
+            .filter(|o| !o.is_avatar())
+            .map(|o| o.full_id)
+            .collect();
+        if self.members.is_empty() {
+            if self.offset >= members.len() {
+                return Err("invalid_prim_offset".into());
+            }
+            self.members = members;
+        } else if members != self.members {
+            return Err("linkset_changed".into());
+        }
+        let end = self.members.len().min(self.offset + 64);
+        self.pending.retain(|&(index, generation, when)| {
+            let id = self.members[index];
+            if let Some(inv) = app
+                .build
+                .contents
+                .objects
+                .get(&id)
+                .filter(|l| !l.loading && l.generation != generation)
+            {
+                for item in inv.items.iter().filter(|it| it.asset_type == contents::AT_LSL_TEXT) {
+                    self.items.push(
+                        json!({"object":id,"prim":objects::name(app,id),"link":if self.members.len()==1 {0}else{index+1},
+                        "item":item.item_id,"name":item.name,"renameable":contents::item_renameable(w,item)}),
+                    );
+                }
+                false
+            } else if when.elapsed() > Duration::from_secs(4) {
+                self.missing.push(id);
+                false
+            } else {
+                true
+            }
+        });
+        while self.next < end && self.pending.len() < 5 {
+            let index = self.next;
+            self.next += 1;
+            let id = self.members[index];
+            let Ok(i) = objects::editable(app, id) else {
+                self.missing.push(id);
+                continue;
+            };
+            if !app.build.contents_items_editable(w, i) {
+                self.missing.push(id);
+                continue;
+            }
+            let key = w.objects.get(i).ok_or("unknown_object")?.key;
+            let generation = app.build.contents.objects.get(&id).map_or(0, |l| l.generation);
+            self.pending.push((index, generation, Instant::now()));
+            return Ok(Step::send(NetCommand::Build(BuildCmd::RequestTaskInventory {
+                handle: key.region,
+                local_id: key.local_id,
+                object_id: id,
+            })));
+        }
+        if !self.pending.is_empty() {
+            return Ok(Step::Wait);
+        }
+        self.items.sort_by_key(|v| v["link"].as_u64());
+        Ok(Step::Finish(
+            json!({"ok":true,"object":self.object,"items":self.items,"total":self.items.len(),
+            "checked":end-self.offset-self.missing.len(),"missing":self.missing,"complete":self.missing.is_empty() && end==self.members.len(),
+            "next_offset":(end<self.members.len()).then_some(end),"prims":self.members.len()}),
+        ))
+    }
 }
 
 enum Stage {
     Start,
     Properties(Instant),
     Listing(u64, bool, Instant),
+    Loading(Uuid, Instant),
+    Loaded(Uuid, Result<String, String>),
     Inserted(Instant),
     Saving(Uuid),
     Saved(Result<ScriptSaved, String>),
@@ -47,6 +150,14 @@ impl Script {
             item,
             stage: Stage::Start,
             list_offset: None,
+            reading: false,
+        }
+    }
+
+    pub(super) fn read(object: Uuid, item: Uuid) -> Self {
+        Self {
+            reading: true,
+            ..Self::new(object, String::new(), String::new(), Some(item))
         }
     }
 
@@ -60,7 +171,10 @@ impl Script {
     pub(super) fn poll(&mut self, app: &mut App) -> Result<Step, String> {
         let object = self.object;
         let idx = objects::editable(app, object)?;
-        if !app.world.rlva_can_save_script(object) || !app.build.contents_items_editable(&app.world, idx) {
+        if self.reading && (app.world.rlva.has("viewscript") || app.world.rlva.has("showinv")) {
+            return Err("script_read_denied".into());
+        }
+        if !self.reading && (!app.world.rlva_can_save_script(object) || !app.build.contents_items_editable(&app.world, idx)) {
             return Err("script_edit_denied".into());
         }
         let o = app.world.objects.get(idx).ok_or("unknown_object")?;
@@ -76,7 +190,7 @@ impl Script {
         };
         let now = Instant::now();
         match &self.stage {
-            Stage::Start if self.list_offset.is_some() => {
+            Stage::Start if self.list_offset.is_some() || self.reading => {
                 self.stage = Stage::Listing(generation, false, now);
                 Ok(list())
             }
@@ -126,6 +240,21 @@ impl Script {
                         Ok(Step::Wait)
                     };
                 };
+                if self.reading {
+                    let item = self.item.filter(|id| !id.is_nil()).ok_or("missing_task_item")?;
+                    let target = ScriptTarget { object, item };
+                    let request = Uuid::new_v4();
+                    let cmd = app.mcp_load_script(target, request).ok_or("script_read_denied")?;
+                    self.name = inv
+                        .items
+                        .iter()
+                        .find(|it| it.item_id == item)
+                        .ok_or("task_item_not_found")?
+                        .name
+                        .clone();
+                    self.stage = Stage::Loading(request, now);
+                    return Ok(Step::send(cmd));
+                }
                 if let Some(offset) = self.list_offset {
                     if app.world.rlva.has("showinv") {
                         return Err("inventory_query_refused".into());
@@ -203,6 +332,21 @@ impl Script {
                     },
                 }))
             }
+            Stage::Loading(_, start) => {
+                if start.elapsed() > Duration::from_secs(20) {
+                    return Err("script_load_timeout".into());
+                }
+                Ok(Step::Wait)
+            }
+            Stage::Loaded(request, result) => {
+                let item = self.item.ok_or("missing_task_item")?;
+                let target = ScriptTarget { object, item };
+                app.mcp_load_script(target, *request).ok_or("script_read_denied")?;
+                let source = result.as_ref().map_err(|_| "script_load_failed")?;
+                Ok(Step::Finish(
+                    json!({"ok":true,"object":object,"item":item,"name":self.name,"source":source}),
+                ))
+            }
             Stage::Saving(_) => Ok(Step::Wait),
             Stage::Saved(result) => {
                 let item = self.item.ok_or("missing_task_item")?;
@@ -242,6 +386,18 @@ impl Script {
 }
 
 impl App {
+    pub(in crate::app) fn mcp_source_reply(&mut self, request: Uuid, target: ScriptTarget, result: &Result<String, String>) -> bool {
+        if let Some(Work::Script(script)) = self.mcp.job.as_mut().map(|job| &mut job.work)
+            && matches!(script.stage, Stage::Loading(id, _) if id == request)
+            && script.object == target.object
+            && script.item == Some(target.item)
+        {
+            script.stage = Stage::Loaded(request, result.clone());
+            return true;
+        }
+        false
+    }
+
     pub(in crate::app) fn mcp_script_reply(&mut self, request: Uuid, target: ScriptTarget, result: &Result<ScriptSaved, String>) -> bool {
         if let Some(Work::Script(script)) = self.mcp.job.as_mut().map(|job| &mut job.work)
             && matches!(script.stage, Stage::Saving(id) if id == request)

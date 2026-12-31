@@ -70,6 +70,10 @@ fn resolve(base: &Path, relative: &Path) -> Result<PathBuf, String> {
 }
 
 impl Spec {
+    pub(crate) fn display_name(&self) -> &str {
+        self.name.as_deref().or_else(|| self.path.file_name()?.to_str()).unwrap_or_default()
+    }
+
     pub(crate) fn is_mesh(&self) -> bool {
         self.kind == Asset::Mesh
     }

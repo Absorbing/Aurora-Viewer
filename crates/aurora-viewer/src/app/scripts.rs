@@ -571,6 +571,20 @@ impl App {
                 .is_some_and(|info| info.can_edit && !aurora_net::scripts::is_slua_item(info.flags))
     }
 
+    pub(super) fn mcp_load_script(&self, target: ScriptTarget, request: Uuid) -> Option<NetCommand> {
+        if self.world.rlva.has("viewscript") || self.world.rlva.has("showinv") || target.object.is_nil() {
+            return None;
+        }
+        let info = self.script_info(target).filter(|info| info.can_read)?;
+        Some(NetCommand::LoadScript {
+            request,
+            target,
+            handle: info.handle,
+            owner: info.owner,
+            asset: info.asset,
+        })
+    }
+
     fn script_info(&self, target: ScriptTarget) -> Option<ScriptInfo> {
         if target.object.is_nil() {
             let inv = &self.world.inventory;

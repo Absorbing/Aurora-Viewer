@@ -7,6 +7,7 @@ use aurora_net::{NetCommand, build::BuildCmd};
 use glam::{Quat, Vec3};
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub(super) struct Edit {
@@ -14,6 +15,53 @@ pub(super) struct Edit {
     tool: Option<Box<BuildTool>>,
     linked: bool,
     before: Option<HashSet<Uuid>>,
+    lookup: Option<Lookup>,
+    interaction: Option<Instant>,
+}
+
+// Fetch uncached names through the viewer's individual property query, which
+// preserves the user's selection. Pace large linksets and allow partial data.
+struct Lookup {
+    ids: Vec<Uuid>,
+    next: usize,
+    after: Instant,
+    deadline: Instant,
+}
+
+pub(super) fn name(app: &App, id: Uuid) -> Option<&str> {
+    app.build.props.get(&id).map(|p| p.name.as_str()).filter(|s| !s.trim().is_empty())
+}
+
+fn names(app: &mut App, lookup: &mut Option<Lookup>, ids: impl Iterator<Item = Uuid>) -> bool {
+    let now = Instant::now();
+    let query = lookup.get_or_insert_with(|| Lookup {
+        ids: ids.filter(|id| name(app, *id).is_none()).take(256).collect(),
+        next: 0,
+        after: now,
+        deadline: now + Duration::from_secs(6),
+    });
+    if now >= query.deadline || query.ids.iter().all(|id| name(app, *id).is_some()) {
+        return true;
+    }
+    if now >= query.after && query.next < query.ids.len() {
+        let end = (query.next + 8).min(query.ids.len());
+        for &id in &query.ids[query.next..end] {
+            if name(app, id).is_some() {
+                continue;
+            }
+            let Some(i) = app.world.objects.index_of_uuid(&id) else { continue };
+            if locked(app, i) || !allowed(app, i) {
+                continue;
+            }
+            let Some(o) = app.world.objects.get(i) else { continue };
+            for cmd in app.build.prim_properties_query(&app.world, o.key) {
+                app.send(cmd)
+            }
+        }
+        query.next = end;
+        query.after = now + Duration::from_millis(100);
+    }
+    false
 }
 
 pub(super) fn point(app: &App, xyz: [f32; 3]) -> Result<Vec3, String> {
@@ -101,12 +149,12 @@ fn inventory(app: &App, query: &str, kind: Option<&str>, offset: usize) -> Resul
     Ok(Step::Finish(json!({"ok":true,"items":items,"loaded_only":true})))
 }
 
-fn nearby(app: &App, radius: f32, offset: usize) -> Result<Step, String> {
+fn nearby(app: &mut App, radius: f32, offset: usize, lookup: &mut Option<Lookup>) -> Result<Step, String> {
     if !(1.0..=512.0).contains(&radius) {
         return Err("invalid_radius".into());
     }
     let w = &app.world;
-    let objects: Vec<_> = w
+    let ids: Vec<_> = w
         .objects
         .iter()
         .filter(|(_, o)| {
@@ -122,12 +170,24 @@ fn nearby(app: &App, radius: f32, offset: usize) -> Result<Step, String> {
         .filter(|(i, _)| allowed(app, *i))
         .skip(offset)
         .take(50)
-        .map(|(i, o)| {
-            json!({"object":o.full_id,"name":app.build.props.get(&o.full_id).map(|p|&p.name),
-            "space":space(w,i),"position":o.position.to_array(),"user_editing":locked(app,i)})
+        .map(|(_, o)| o.full_id)
+        .collect();
+    if !names(app, lookup, ids.iter().copied()) {
+        return Ok(Step::Wait);
+    }
+    let w = &app.world;
+    let objects: Vec<_> = ids
+        .iter()
+        .filter_map(|id| {
+            let i = w.objects.index_of_uuid(id)?;
+            let o = w.objects.get(i)?;
+            Some(json!({"object":o.full_id,"name":name(app,*id),
+            "space":space(w,i),"position":o.position.to_array(),"user_editing":locked(app,i)}))
         })
         .collect();
-    Ok(Step::Finish(json!({"ok":true,"objects":objects})))
+    Ok(Step::Finish(
+        json!({"ok":true,"objects":objects,"names_complete":ids.iter().all(|id|name(app,*id).is_some())}),
+    ))
 }
 
 fn inspect(app: &App, id: Uuid) -> Result<Step, String> {
@@ -150,13 +210,22 @@ fn inspect(app: &App, id: Uuid) -> Result<Step, String> {
         .or_else(|| crate::scene::Scene::object_transform(w, idx, std::time::Instant::now(), 0).map(|(p, r, _)| (p, r)))
         .ok_or("object_not_ready")?;
     let mesh = o.visual_volume().sculpt.filter(|s| s.is_mesh());
+    let links: Vec<_> = members
+        .iter()
+        .enumerate()
+        .map(|(n, id)| {
+            json!({
+                "link":if members.len()==1{0}else{n+1},"object":id,"name":name(app,*id)
+            })
+        })
+        .collect();
     let faces = match mesh {
         Some(m) => app.scene.meshes.face_count(&m.texture),
         None => Some(app.build.num_faces(w, idx)),
     };
     Ok(Step::Finish(json!({
         "ok":true,"object":id,"root":w.objects.get(root).map(|p| p.full_id),"space":space(w,idx),
-        "name":app.build.props.get(&id).map(|p|&p.name),
+        "name":name(app,id),"links":links,"names_complete":members.iter().all(|id|name(app,*id).is_some()),
         "user_editing":locked(app,idx),"members":members,"position":pos.to_array(),"rotation":rot.to_array(),
         "scale":o.scale.to_array(),"faces":faces,"modify":app.build.can_modify(w, idx)
     })))
@@ -284,6 +353,8 @@ impl Edit {
             tool: None,
             linked: false,
             before: None,
+            lookup: None,
+            interaction: None,
         }
     }
 
@@ -323,12 +394,29 @@ impl Edit {
                     .collect();
                 Ok(Step::Finish(json!({"ok":true,"object":object,"errors":errors})))
             }
-            Action::Nearby { radius, offset } => nearby(app, radius.unwrap_or(64.0), offset.unwrap_or(0)),
+            Action::Nearby { radius, offset } => nearby(app, radius.unwrap_or(64.0), offset.unwrap_or(0), &mut self.lookup),
             Action::Folders { query, offset } => super::operations::folders(app, query.clone().unwrap_or_default(), offset.unwrap_or(0)),
             Action::Inventory { query, kind, offset } => {
                 inventory(app, query.as_deref().unwrap_or(""), kind.as_deref(), offset.unwrap_or(0))
             }
-            Action::Inspect { object } => inspect(app, *object),
+            Action::Inspect { object } => {
+                let i = app
+                    .world
+                    .objects
+                    .index_of_uuid(object)
+                    .filter(|&i| allowed(app, i))
+                    .ok_or("unknown_or_denied")?;
+                let ids: Vec<_> = build::family(&app.world, build::root_of(&app.world, i))
+                    .into_iter()
+                    .filter_map(|i| app.world.objects.get(i))
+                    .filter(|o| !o.is_avatar())
+                    .map(|o| o.full_id)
+                    .collect();
+                if !names(app, &mut self.lookup, ids.into_iter()) {
+                    return Ok(Step::Wait);
+                }
+                inspect(app, *object)
+            }
             Action::Apply { object, item, face, kind } => apply(app, *object, *item, *face, *kind),
             Action::Transform {
                 object,
@@ -424,7 +512,7 @@ impl Edit {
                 }
                 Ok(Step::Wait)
             }
-            _ => Err("invalid_operation".into()),
+            other => super::interact::poll(app, other, &mut self.interaction),
         }
     }
 }

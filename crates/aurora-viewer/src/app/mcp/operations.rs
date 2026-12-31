@@ -351,21 +351,23 @@ impl App {
     }
 }
 
-// Request the listing afresh twice. A local optimistic removal cannot count as confirmation.
-pub(super) struct Remove {
+// Request the listing afresh twice. Only the simulator can confirm a change.
+pub(super) struct ContentsChange {
     object: Uuid,
     item: Uuid,
     name: String,
+    new_name: Option<String>,
     sent: bool,
     wait: Option<(u64, Instant)>,
     after: Instant,
 }
-impl Remove {
-    pub fn new(object: Uuid, item: Uuid, name: String) -> Self {
+impl ContentsChange {
+    pub fn new(object: Uuid, item: Uuid, name: String, new_name: Option<String>) -> Self {
         Self {
             object,
             item,
             name,
+            new_name,
             sent: false,
             wait: None,
             after: Instant::now(),
@@ -373,11 +375,18 @@ impl Remove {
     }
     pub fn poll(&mut self, app: &mut App) -> Result<Step, String> {
         let idx = objects::editable(app, self.object)?;
-        if !app.build.contents_removable(&app.world, idx)
-            || !app.world.rlva_can_save_script(self.object)
-            || app.world.rlva.has("showinv")
-            || !valid_name(&self.name)
-            || self.item.is_nil()
+        if app.world.rlva.has("showinv") || self.item.is_nil() {
+            return Err("contents_change_denied".into());
+        }
+        if let Some(new_name) = &self.new_name {
+            if !app.build.contents_items_editable(&app.world, idx)
+                || !valid_name(new_name)
+                || self.name == *new_name
+                || actions::clean_name(new_name).ok().as_ref() != Some(new_name)
+            {
+                return Err("rename_denied_or_invalid_name".into());
+            }
+        } else if !app.build.contents_removable(&app.world, idx) || !app.world.rlva_can_save_script(self.object) || !valid_name(&self.name)
         {
             return Err("script_removal_denied".into());
         }
@@ -404,6 +413,32 @@ impl Remove {
             };
         };
         let found = inv.items.iter().find(|i| i.item_id == self.item);
+        if let Some(new_name) = &self.new_name {
+            let item = found.ok_or("task_item_not_found")?;
+            if self.sent {
+                if item.name != *new_name {
+                    return Err("rename_unconfirmed_check_contents".into());
+                }
+                return Ok(Step::Finish(json!({"ok":true,"object":self.object,"item":self.item,
+                    "previous":self.name,"name":item.name,"type":item.asset_type})));
+            }
+            if item.name != self.name || !contents::item_renameable(&app.world, item) {
+                return Err("item_changed_or_rename_denied".into());
+            }
+            if inv.items.iter().any(|it| it.name == *new_name) {
+                return Err("name_in_use".into());
+            }
+            let mut item = Box::new(item.clone());
+            item.name.clone_from(new_name);
+            self.sent = true;
+            self.wait = None;
+            self.after = Instant::now() + Duration::from_millis(900);
+            return Ok(Step::send(NetCommand::Build(BuildCmd::UpdateTaskInventory {
+                handle,
+                local_id,
+                item,
+            })));
+        }
         if self.sent {
             return if found.is_some() {
                 Err("script_removal_unconfirmed".into())

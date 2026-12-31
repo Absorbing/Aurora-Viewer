@@ -75,6 +75,8 @@ enum Task {
     Remove(Cleanup),
     Sort,
     Finish,
+    // Only inserted by the fixed offline Activity exercise below.
+    Demo(fn(Uuid, Uuid, [f32; 3]) -> Action),
     Final,
 }
 
@@ -311,6 +313,12 @@ impl Run {
                 row.done = true;
                 return Ok(None);
             }
+            Task::Demo(step) => {
+                if !app.demo {
+                    return Err("offline_only".into());
+                }
+                step(obj()?, *row.scripts.first().ok_or("missing_demo_script")?, row.position)
+            }
             Task::Final => Action::Verify {
                 targets: self.report.packages.iter().map(Row::target).collect::<Result<Vec<Target>, _>>()?,
             },
@@ -421,7 +429,7 @@ impl App {
             return;
         }
         self.panels.mcp = true;
-        if mode != "install" {
+        if mode != "install" && mode != "activity" {
             return;
         }
         let item = Uuid::from_u128(8100);
@@ -440,6 +448,46 @@ impl App {
         ]});
         if let Ok(plan) = serde_json::from_value(plan) {
             let result = self.mcp_install(plan, Uuid::new_v4());
+            if mode == "activity"
+                && let Some(run) = self.mcp.run.as_mut()
+            {
+                self.mcp.tab = 2;
+                // The last package has a script whose UUID is known only after
+                // insertion. Exercise the ordinary read, rename and readback paths.
+                let before_finish = run.queue.len() - 2;
+                let steps = [
+                    Task::Insert(Script {
+                        name: "New Script".into(),
+                        source: "default { state_entry() { } }".into(),
+                        setup_ms: None,
+                    }),
+                    Task::Demo(|object, _, _| Action::Inspect { object }),
+                    Task::Demo(|object, _, _| Action::Touch { object }),
+                    Task::Demo(|object, _, _| Action::Dialogs { object }),
+                    Task::Demo(|object, _, _| Action::ScriptOutput { object, after_ms: None }),
+                    Task::Demo(|_, _, target| Action::Screenshot {
+                        eye: (Vec3::from_array(target) + Vec3::new(0., -4., 1.)).to_array(),
+                        target,
+                        width: Some(640),
+                        height: Some(360),
+                        fov_degrees: None,
+                        midday: Some(true),
+                        lod_factor: Some(3.),
+                    }),
+                    Task::Demo(|object, item, _| Action::ScriptSource { object, item }),
+                    Task::Demo(|object, item, _| Action::RenameContent {
+                        object,
+                        item,
+                        name: "New Script".into(),
+                        new_name: "Display controller".into(),
+                    }),
+                    Task::Demo(|object, _, _| Action::Contents { object, offset: None }),
+                    Task::Demo(|object, _, _| Action::FindScripts { object, offset: None }),
+                ];
+                for step in steps.into_iter().rev() {
+                    run.queue.insert(before_finish, (2, step));
+                }
+            }
             log::info!("MCP offline exercise: {result}");
         }
     }

@@ -5406,6 +5406,9 @@ impl App {
             return;
         }
         if let NetEvent::ScriptLoaded { request, target, result } = ev {
+            if self.mcp_source_reply(request, target, &result) {
+                return;
+            }
             self.script_editors.loaded(request, target, result);
             return;
         }
@@ -14409,7 +14412,9 @@ impl App {
                 detail: self.settings.avatar_physics_detail,
                 pixel_angle: lod_height as f32 / self.camera.fov_y.max(1e-3),
             };
-            self.scene.lod_factor = self.settings.lod_factor;
+            // Both cameras share geometry. A capture can temporarily request
+            // a different level of detail without writing the user's settings.
+            self.scene.lod_factor = self.mcp_lod().unwrap_or(self.settings.lod_factor);
             self.scene.set_pbr_enabled(&mut self.world, self.settings.pbr_enabled);
             let (repair, lighten) = self.lod_options();
             self.scene

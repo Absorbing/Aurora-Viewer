@@ -25,11 +25,26 @@ use std::sync::Arc;
 /// Width, height and packed RGBA8.
 pub type Picture = (u32, u32, Vec<u8>);
 
+/// An optional EEP light for this view only. The window keeps its own sky.
+#[derive(Debug, Clone)]
+pub struct Lighting {
+    pub sky: crate::types::SkyParams,
+    pub sun_dir: Vec3,
+    pub sun_color: Vec3,
+    pub sun_visible: f32,
+    pub zenith: Vec3,
+    pub horizon: Vec3,
+    pub ground: Vec3,
+    pub fog_color: Vec3,
+    pub fog_density: f32,
+}
+
 /// What the viewer asks the second camera to draw this frame: where it
 /// looks from, its projection (reverse-Z infinite, as the window's) and
 /// the size of the picture in pixels.
 #[derive(Debug, Clone)]
 pub struct SecondViewJob {
+    pub lighting: Option<Arc<Lighting>>,
     /// One-shot world-only image. Never falls back to the main window.
     pub readback: Option<std::sync::mpsc::Sender<Picture>>,
     pub view: Mat4,
@@ -263,6 +278,20 @@ pub(crate) fn packet(main: &FramePacket, job: &SecondViewJob) -> FramePacket {
     }
     let mut params = main.params.clone();
     params.view = job.view;
+    if let Some(light) = &job.lighting {
+        params.sky = light.sky;
+        params.sun_dir = light.sun_dir;
+        params.sun_color = light.sun_color;
+        params.sun_visible = light.sun_visible;
+        params.sky_zenith = light.zenith;
+        params.sky_horizon = light.horizon;
+        params.ground_color = light.ground;
+        params.fog_color = light.fog_color;
+        params.fog_density = light.fog_density;
+        params.clear_color = light.fog_color.extend(1.0);
+        params.exposure_cut = true;
+        params.exposure_lock = false;
+    }
     params.proj = job.proj;
     params.camera_pos = job.eye;
     params.fov_y = job.fov_y;

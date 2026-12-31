@@ -317,6 +317,10 @@ simulator's physics.
   Builds tracks each package through installation and shows the measured
   land impact, inventory moves and setup scripts removed. Expand any row
   for coordinates and a copyable object ID. Saved reports reopen here.
+  Activity shows what changed on each object. Paired clients can inspect
+  scripts across a linkset, rename task items, read permitted sources and
+  owner messages, use object menus, sit, stand and send channel commands.
+  The capture can use midday lighting and a temporary level of detail.
   See the [local MCP setup and tool reference](../scripts/AURORA_MCP.md).
 
 - **LiveMesh**: see your Blender or Maya mesh in the viewer while you edit it, with

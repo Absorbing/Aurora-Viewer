@@ -301,6 +301,7 @@ fn session(ui: &mut Ui, p: &Palette, s: &mut Panel) {
                 ui.label(RichText::new(code(id)).monospace().size(27.).color(p.violet_pale));
                 caption(ui, p, tr!("mcp-match"));
             });
+            caption(ui, p, tr!("mcp-act-notice"));
             ui.add_space(6.);
             ui.horizontal(|ui| {
                 let size = vec2((ui.available_width() - ui.spacing().item_spacing.x) * 0.5, 32.);
@@ -328,6 +329,7 @@ fn session(ui: &mut Ui, p: &Palette, s: &mut Panel) {
     }
     if !online {
         caption(ui, p, tr!("mcp-summary"));
+        caption(ui, p, tr!("mcp-act-notice"));
     }
     ui.add_space(6.);
     card(p).show(ui, |ui| {
@@ -421,7 +423,61 @@ impl App {
         let agent = self.world.agent_id;
         let ready = self.mcp_ready();
         let restricted = !ready || self.world.rlva.has("showinv");
-        let s = &mut self.mcp;
+        let (stop, cancel) = self.mcp.show(ctx, p, &mut self.panels.mcp, agent, ready, restricted);
+        if cancel {
+            self.mcp_cancel()
+        }
+        if stop {
+            self.mcp_stop()
+        }
+    }
+}
+
+fn activity(ui: &mut Ui, p: &Palette, s: &Panel) {
+    let entries = s.job.iter().map(|job| &job.activity).chain(s.history.iter());
+    if s.job.is_none() && s.history.is_empty() {
+        caption(ui, p, tr!("mcp-no-events"));
+    }
+    for entry in entries {
+        ui.push_id(entry.id, |ui| {
+            card(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    mark(ui, p, entry.status, 16.);
+                    ui.strong(entry.title());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        caption(ui, p, &entry.when);
+                    });
+                });
+                if !entry.subject.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(&entry.subject).strong().color(p.violet_pale)).wrap());
+                }
+                if !entry.info.is_empty() {
+                    let color = if entry.status == "failed" { p.rose } else { p.muted };
+                    ui.add(egui::Label::new(RichText::new(entry.info.join("  ·  ")).color(color).size(12.5)).wrap());
+                }
+                egui::CollapsingHeader::new(tr!("mcp-act-details")).show(ui, |ui| {
+                    ui.monospace(format!("{}   aurora_{}", entry.client, entry.method));
+                    for detail in &entry.details {
+                        ui.add(egui::Label::new(detail).wrap());
+                    }
+                });
+            });
+        });
+    }
+}
+
+impl Panel {
+    fn show(
+        &mut self,
+        ctx: &egui::Context,
+        p: &Palette,
+        open: &mut bool,
+        agent: uuid::Uuid,
+        ready: bool,
+        restricted: bool,
+    ) -> (bool, bool) {
+        let s = self;
         if let Some(rx) = &s.picker {
             match rx.try_recv() {
                 Ok(path) => {
@@ -436,10 +492,12 @@ impl App {
         }
         let work = crate::ui::layout::work_area(ctx);
         let pos = egui::pos2(work.left() + 60., work.top() + 56.);
-        let mut window = Floater::new("mcp", tr!("mcp-title"), pos, vec2(464., 632.)).margin(egui::Margin::same(16));
+        let mut window = Floater::new("mcp", tr!("mcp-title"), pos, vec2(464., 632.))
+            .margin(egui::Margin::same(16))
+            .steady_size();
         window.min_size = vec2(370., 340.);
         let (mut stop, mut cancel) = (false, false);
-        window.show(ctx, p, &mut self.panels.mcp, |ui| {
+        window.show(ctx, p, open, |ui| {
             let online = s.server.is_some();
             let (color, label) = if !online {
                 (p.muted, tr!("mcp-offline"))
@@ -471,79 +529,129 @@ impl App {
             );
             ui.add_space(8.);
             let detail = s.tab == 1 && s.selected.is_some();
-            let footer = if detail || s.tab == 0 { 52. } else { 1. };
-            let h = (ui.available_height() - footer).max(80.);
+            // The body can scroll all the way down to the actual footer even
+            // at large text sizes. It cannot force the window to grow.
+            let (mut body, footer) = widgets::above_footer(ui);
             egui::ScrollArea::vertical()
                 .id_salt(("mcp-body", s.tab, s.selected))
-                .max_height(h)
+                .max_height(body.available_height())
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
+                .show(&mut body, |ui| {
                     ui.spacing_mut().item_spacing.y = 6.;
                     match s.tab {
                         0 => session(ui, p, s),
                         1 if restricted => caption(ui, p, tr!("mcp-locked")),
                         1 => builds(ui, p, s),
-                        _ => {
-                            if let Some(job) = &s.job {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.strong(job.method);
-                                });
-                            }
-                            if s.history.is_empty() {
-                                caption(ui, p, tr!("mcp-no-events"));
-                            }
-                            for line in &s.history {
-                                ui.monospace(line);
-                                widgets::divider(ui, p);
-                            }
-                        }
+                        _ if restricted => caption(ui, p, tr!("mcp-locked")),
+                        _ => activity(ui, p, s),
                     }
                 });
-            ui.add_space(9.);
-            let size = vec2(ui.available_width(), 35.);
-            if s.tab == 0 {
-                if online {
-                    stop = widgets::danger_button_sized(ui, p, tr!("mcp-stop").as_ref(), size).clicked();
-                } else {
-                    ui.add_enabled_ui(ready && s.picker.is_none() && s.run.is_none(), |ui| {
-                        if widgets::primary_button_sized(ui, p, tr!("mcp-start").as_ref(), size).clicked() {
-                            match wire::Server::start(s.port, ctx.clone()) {
-                                Ok(server) => {
-                                    s.history.clear();
-                                    s.started = std::time::SystemTime::now();
-                                    s.remaining = s.limit;
-                                    s.agent = agent;
-                                    s.server = Some(server);
-                                    s.failed = false;
+            footer.show(ui, |ui| {
+                if detail || s.tab == 0 {
+                    ui.add_space(9.);
+                    let size = vec2(ui.available_width(), 35.);
+                    if s.tab == 0 {
+                        if online {
+                            stop = widgets::danger_button_sized(ui, p, tr!("mcp-stop").as_ref(), size).clicked();
+                        } else {
+                            ui.add_enabled_ui(ready && s.picker.is_none() && s.run.is_none(), |ui| {
+                                if widgets::primary_button_sized(ui, p, tr!("mcp-start").as_ref(), size).clicked() {
+                                    match wire::Server::start(s.port, ctx.clone()) {
+                                        Ok(server) => {
+                                            s.history.clear();
+                                            s.started = std::time::SystemTime::now();
+                                            s.remaining = s.limit;
+                                            s.agent = agent;
+                                            s.server = Some(server);
+                                            s.failed = false;
+                                        }
+                                        Err(_) => s.failed = true,
+                                    }
                                 }
-                                Err(_) => s.failed = true,
-                            }
+                            });
                         }
-                    });
+                    } else if detail {
+                        ui.horizontal(|ui| {
+                            let running = s.run.as_ref().is_some_and(|r| Some(r.report.job) == s.selected);
+                            let width = if running {
+                                (size.x - ui.spacing().item_spacing.x) * 0.5
+                            } else {
+                                size.x
+                            };
+                            if running && widgets::danger_button_sized(ui, p, tr!("mcp-cancel").as_ref(), vec2(width, size.y)).clicked() {
+                                cancel = true;
+                            }
+                            if widgets::primary_button_sized(ui, p, tr!("mcp-back").as_ref(), vec2(width, size.y)).clicked() {
+                                s.selected = None;
+                            }
+                        });
+                    }
                 }
-            } else if detail {
-                ui.horizontal(|ui| {
-                    let running = s.run.as_ref().is_some_and(|r| Some(r.report.job) == s.selected);
-                    let width = if running {
-                        (size.x - ui.spacing().item_spacing.x) * 0.5
-                    } else {
-                        size.x
-                    };
-                    if running && widgets::danger_button_sized(ui, p, tr!("mcp-cancel").as_ref(), vec2(width, size.y)).clicked() {
-                        cancel = true;
-                    }
-                    if widgets::primary_button_sized(ui, p, tr!("mcp-back").as_ref(), vec2(width, size.y)).clicked() {
-                        s.selected = None;
-                    }
-                });
-            }
+            });
         });
-        if cancel {
-            self.mcp_cancel()
-        }
-        if stop {
-            self.mcp_stop()
+        (stop, cancel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::widgets::elide_tests::Frames;
+    use egui::{Event, PointerButton};
+
+    #[test]
+    fn mcp_can_grow_and_shrink_and_keeps_the_footer_on_screen() {
+        for scale in [1.0, 1.4] {
+            let mut frames = Frames::new();
+            let theme = crate::theme::Theme::default();
+            theme.apply(&frames.ctx, scale);
+            crate::ui::fonts::apply(&frames.ctx, crate::ui::fonts::DEFAULT);
+            let p = theme.palette();
+            let mut panel = Panel::default();
+            let mut open = true;
+            let mut frame = |tab, events| {
+                panel.tab = tab;
+                let texts = frames.run(events, |ui| {
+                    panel.show(ui.ctx(), &p, &mut open, uuid::Uuid::nil(), true, false);
+                });
+                let rect = frames.ctx.memory(|m| m.area_rect(egui::Id::unique("mcp")).unwrap());
+                (rect, texts)
+            };
+            let press = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            for tab in [0, 1, 2] {
+                for _ in 0..10 {
+                    frame(tab, vec![]);
+                }
+                for goal in [vec2(610., 700.), vec2(390., 360.)] {
+                    let rect = frame(tab, vec![]).0;
+                    let from = rect.right_bottom() - vec2(6., 6.);
+                    let to = from + (goal - rect.size());
+                    frame(tab, vec![Event::PointerMoved(from)]);
+                    frame(tab, vec![press(from, true)]);
+                    frame(tab, vec![Event::PointerMoved(to)]);
+                    frame(tab, vec![press(to, false)]);
+                    for _ in 0..15 {
+                        frame(tab, vec![]);
+                    }
+                    let (size, texts) = frame(tab, vec![]);
+                    assert!(
+                        (size.size() - goal).length() < 3.0,
+                        "tab {tab}, scale {scale}: {size:?} wanted {goal:?}"
+                    );
+                    if tab == 0 {
+                        assert!(
+                            texts
+                                .iter()
+                                .any(|t| t.source == tr!("mcp-start") && t.rect.bottom() <= size.bottom())
+                        );
+                    }
+                }
+            }
         }
     }
 }

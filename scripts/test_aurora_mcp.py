@@ -17,6 +17,35 @@ def rpc(method, params=None, ident=1):
 
 
 class Protocol(unittest.TestCase):
+    def test_duplicate_script_names_need_explicit_ids_and_expected_name(self):
+        args = dict(object="prim", item="task", name="New Script", new_name="Drive")
+        with patch.object(mcp, "exchange", return_value={"ok": True}) as ex:
+            for key in args:
+                with self.assertRaises(ValueError):
+                    mcp.call("aurora_rename_content", {k: v for k, v in args.items() if k != key})
+            ex.assert_not_called()
+            mcp.call("aurora_rename_content", args)
+            ex.assert_called_once_with(dict(type="rename_content", **args))
+
+    def test_no_guessing_dialogs_or_public_channel(self):
+        with patch.object(mcp, "exchange") as ex:
+            for name, args in [("dialog_reply", dict(object="o", dialog=4, index=0)),
+                               ("chat", dict(channel=0, message="hi")), ("chat", dict(channel=True, message="oops")),
+                               ("script_source", dict(object="o")), ("stand", {}), ("script_output", {})]:
+                with self.assertRaises(ValueError):
+                    mcp.call("aurora_" + name, args)
+            ex.assert_not_called()
+
+    def test_photo_and_interaction_options_reach_the_viewer(self):
+        for name, args in [("screenshot", dict(eye=[0, 1, 2], target=[1, 2, 3], midday=True, lod_factor=3.5)),
+                           ("chat", dict(channel=-42, message="test")), ("touch", dict(object="door")),
+                           ("script_output", dict(object="o", after_ms=10)), ("sit", dict(object="seat")),
+                           ("find_scripts", dict(object="o", offset=64)),
+                           ("dialogs", dict(object="o")), ("script_source", dict(object="o", item="script"))]:
+            with patch.object(mcp, "exchange", return_value={"ok": True}) as ex:
+                mcp.call("aurora_" + name, args)
+                ex.assert_called_once_with(dict(type=name, **args))
+
     def test_install_and_poll_no_duplicate_dispatch(self):
         plan = {"name": "Showroom", "packages": [{"name": "Floor", "item": "id", "position": [1, 2, 3]}]}
         with patch.object(mcp, "exchange", side_effect=[{"ok": True, "job": "j"},
