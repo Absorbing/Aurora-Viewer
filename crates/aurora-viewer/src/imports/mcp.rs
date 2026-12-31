@@ -70,6 +70,10 @@ fn resolve(base: &Path, relative: &Path) -> Result<PathBuf, String> {
 }
 
 impl Spec {
+    pub(crate) fn is_mesh(&self) -> bool {
+        self.kind == Asset::Mesh
+    }
+
     pub(crate) fn load_in(self, base: &Path, prefs: Preferences) -> Result<Entry, String> {
         if !base.is_absolute() || !base.is_dir() {
             return Err("absolute_import_directory_required".into());

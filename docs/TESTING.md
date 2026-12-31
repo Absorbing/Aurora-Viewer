@@ -1680,6 +1680,8 @@ when unfocused") is ignored during a screenshot.
 | `AURORA_DEMO_PIE=1` | Right-click pie menu |
 | `AURORA_DEMO_TEXT_MENU=1` | Right-click menu of a text field (Cut, Copy, Paste…) |
 | `AURORA_DEMO_MENU_SEARCH=<query>` | Wolf menu filtered by its search field |
+| `AURORA_DEMO_MCP=panel` or `install` | Open MCP control, or run three offline packages through the installer without starting the network listener. Use `AURORA_DEMO_MEDIA_PACK=declined` to keep the media prompt out of the capture. |
+| `AURORA_DEMO_MCP_REPORTS` | Optional absolute output directory for offline MCP reports. Look under its inventory root UUID for the JSON. The install scenario should have three distinct objects, 3.0 total land impact, one setup script removed, one face submitted and two inventory items moved. All three packages use the same source object item. |
 | `AURORA_DEMO_COMMAND_SEARCH=<query>[,run or ,confirm or ,menus]` | Filters or runs a result in Quick Find, shows its menus, or forces `off` / `closed` for profiling |
 | `AURORA_DEMO_POINTER=<points>` | Moves, clicks or holds the pointer over the interface |
 | `AURORA_DEMO_HOVER=1` or `"x,y"` | Cursor swept, or resting on a pixel, on hover |

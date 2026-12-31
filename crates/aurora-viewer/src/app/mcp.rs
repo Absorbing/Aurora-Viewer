@@ -1,8 +1,11 @@
 //! Local MCP control of a running viewer. The viewer alone decides which
 //! calls may write, checks permissions at dispatch and owns the upload budget.
 mod capture;
+mod install;
 mod objects;
+mod operations;
 mod panel;
+mod reports;
 mod scripts;
 mod uploads;
 mod wire;
@@ -29,6 +32,36 @@ enum Surface {
 enum Action {
     Connect,
     Status,
+    Folders {
+        query: Option<String>,
+        offset: Option<usize>,
+    },
+    Organize {
+        items: Vec<Uuid>,
+        folder: operations::Folder,
+    },
+    Verify {
+        targets: Vec<operations::Target>,
+    },
+    RemoveScript {
+        object: Uuid,
+        item: Uuid,
+        name: String,
+    },
+    Install {
+        plan: Box<install::Plan>,
+    },
+    Report {
+        job: Option<Uuid>,
+    },
+    Cancel {
+        job: Uuid,
+    },
+    #[serde(skip)]
+    ConfirmRez {
+        object: Uuid,
+        item: Uuid,
+    },
     Contents {
         object: Uuid,
         offset: Option<usize>,
@@ -91,6 +124,14 @@ impl Action {
         match self {
             Self::Connect => "connect",
             Self::Status => "status",
+            Self::Folders { .. } => "folders",
+            Self::Organize { .. } => "organize",
+            Self::Verify { .. } => "verify",
+            Self::RemoveScript { .. } => "remove_script",
+            Self::Install { .. } => "install",
+            Self::Report { .. } => "report",
+            Self::Cancel { .. } => "cancel",
+            Self::ConfirmRez { .. } => "confirm_rez",
             Self::Contents { .. } => "contents",
             Self::ScriptErrors { .. } => "script_errors",
             Self::Nearby { .. } => "nearby",
@@ -121,6 +162,12 @@ pub(super) struct Panel {
     pairing: Option<(Uuid, Instant)>,
     job: Option<Box<Job>>,
     history: VecDeque<String>,
+    run: Option<install::Run>,
+    archive: reports::Archive,
+    tab: usize,
+    selected: Option<Uuid>,
+    demo_opened: bool,
+    picker: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
 }
 
 impl Default for Panel {
@@ -138,12 +185,18 @@ impl Default for Panel {
             pairing: None,
             job: None,
             history: VecDeque::new(),
+            run: None,
+            archive: Default::default(),
+            tab: 0,
+            selected: None,
+            demo_opened: false,
+            picker: None,
         }
     }
 }
 
 struct Job {
-    reply: Sender<Value>,
+    reply: Option<Sender<Value>>,
     method: &'static str,
     session: Uuid,
     region: Option<(u32, u32)>,
@@ -152,6 +205,10 @@ struct Job {
 }
 
 enum Work {
+    Sort(Box<operations::Sort>),
+    Remove(operations::Remove),
+    Verify(operations::Verify),
+    Confirm(install::Confirm),
     Import(Box<uploads::Import>),
     Script(scripts::Script),
     Object(objects::Edit),
@@ -190,8 +247,8 @@ impl Panel {
         self.clients.clear();
         self.pairing = None;
         self.agent = Uuid::nil();
-        if let Some(job) = self.job.take() {
-            let _ = job.reply.send(error("stopped_check_world_and_inventory"));
+        if let Some(reply) = self.job.take().and_then(|job| job.reply) {
+            let _ = reply.send(error("stopped_check_world_and_inventory"));
         }
     }
 
@@ -206,6 +263,7 @@ impl Panel {
             return Some(error("pairing_busy"));
         }
         self.pairing = Some((session, Instant::now()));
+        self.tab = 0;
         Some(json!({"ok":true,"pending":true}))
     }
 }
@@ -225,6 +283,7 @@ impl App {
     }
 
     fn mcp_stop(&mut self) {
+        self.mcp_finish_run(Some("cancelled".into()));
         if let Some(mut job) = self.mcp.job.take() {
             if let Work::Object(edit) = &mut job.work {
                 edit.release(self);
@@ -235,18 +294,42 @@ impl App {
     }
 
     pub(super) fn mcp_tick(&mut self) {
-        let Some(server) = &self.mcp.server else { return };
-        if self.world.agent_id != self.mcp.agent || self.exit_prompt.quitting() {
-            self.mcp.stop();
+        if self.demo && !self.mcp.demo_opened && self.frame_count >= 350 && self.mcp_ready() {
+            self.mcp.demo_opened = true;
+            self.mcp_demo_install();
+        }
+        self.mcp_archive();
+        if self.mcp.server.is_none() && self.mcp.run.is_none() {
+            return;
+        }
+        if (self.mcp.server.is_some() && self.world.agent_id != self.mcp.agent) || self.exit_prompt.quitting() {
+            self.mcp_stop();
             return;
         }
         if self.mcp.pairing.is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(90)) {
             self.mcp.pairing = None;
         }
-        match server.calls.try_recv() {
-            Ok(call) => self.mcp_call(call),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.mcp_stop(),
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        if let Some(server) = &self.mcp.server {
+            match server.calls.try_recv() {
+                Ok(call) => self.mcp_call(call),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.mcp_stop(),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.mcp.job.is_none()
+            && let Some(mut run) = self.mcp.run.take()
+        {
+            let next = run.next(self);
+            let session = run.session;
+            self.mcp.run = Some(run);
+            match next {
+                Ok(Some(action)) => self.mcp_begin(action, session, None),
+                Ok(None) => return,
+                Err(reason) => {
+                    self.mcp_finish_run(Some(reason));
+                    return;
+                }
+            }
         }
         let Some(mut job) = self.mcp.job.take() else { return };
         let mut remaining = self.mcp.remaining;
@@ -256,6 +339,10 @@ impl App {
             Step::Finish(error("timed_out_check_inventory_and_world"))
         } else {
             match &mut job.work {
+                Work::Verify(v) => v.poll(self),
+                Work::Confirm(v) => v.poll(self),
+                Work::Remove(v) => v.poll(self),
+                Work::Sort(v) => v.poll(self),
                 Work::Import(task) => task.poll(self, &mut remaining),
                 Work::Object(edit) => edit.poll(self),
                 Work::Script(script) => script.poll(self),
@@ -275,7 +362,15 @@ impl App {
                 result["demo"] = json!(self.demo);
                 result["remaining"] = json!(remaining);
                 self.mcp.record(job.session, job.method, &result);
-                let _ = job.reply.send(result);
+                if let Some(reply) = job.reply {
+                    let _ = reply.send(result);
+                } else if let Some(run) = self.mcp.run.as_mut() {
+                    match run.accept(job.method, &result) {
+                        Ok(true) => self.mcp_finish_run(None),
+                        Err(reason) => self.mcp_finish_run(Some(reason)),
+                        Ok(false) => {}
+                    }
+                }
             }
             Step::Wait => {
                 self.mcp.job = Some(job);
@@ -304,24 +399,79 @@ impl App {
             let _ = reply.send(answer);
             return;
         }
-        let method = action.label();
         let ready = self.mcp_ready();
+        let busy = self.mcp.job.is_some() || self.mcp.run.is_some();
         if matches!(action, Action::Status) {
             let _ = reply.send(json!({
-                "ok":true, "demo":self.demo, "ready":ready, "busy":self.mcp.job.is_some(),
+                "ok":true, "demo":self.demo, "ready":ready, "busy":busy,"job":self.mcp.run.as_ref().map(|r|r.report.job),
                 "limit":self.mcp.limit, "remaining":self.mcp.remaining, "uploads":!self.mcp.root.is_empty(),
                 "position":ready.then(|| self.world.agent.position.to_array())
             }));
             return;
         }
-        if !ready || self.mcp.job.is_some() {
+        if let Action::Cancel { job } = action {
+            if self.mcp.run.as_ref().is_some_and(|r| r.session == session && r.report.job == job) {
+                self.mcp_cancel();
+                let _ = reply.send(json!({"ok":true,"cancelled":job,"check_world":true}));
+            } else {
+                let _ = reply.send(error("unknown_job_or_wrong_session"));
+            }
+            return;
+        }
+        if let Action::Report { job } = action {
+            let _ = reply.send(if ready && !self.world.rlva.has("showinv") {
+                self.mcp.report(job)
+            } else {
+                error("not_ready_or_restricted")
+            });
+            return;
+        }
+        if !ready || busy {
             let _ = reply.send(error(if ready { "busy" } else { "not_ready_or_restricted" }));
             return;
         }
+        if let Action::Install { plan } = action {
+            let result = self.mcp_install(*plan, session);
+            let _ = reply.send(result);
+            return;
+        }
+        self.mcp_begin(action, session, Some(reply));
+    }
+    fn mcp_cancel(&mut self) {
+        if self.mcp.run.is_some() {
+            self.mcp.job = None;
+            self.mcp_finish_run(Some("cancelled".into()));
+        }
+    }
+    fn mcp_install(&mut self, plan: install::Plan, session: Uuid) -> Value {
+        match plan.start(self, session) {
+            Err(reason) => error(&reason),
+            Ok(run) => {
+                let id = run.report.job;
+                self.mcp.run = Some(run);
+                self.mcp.selected = Some(id);
+                if self.mcp.pairing.is_none() {
+                    self.mcp.tab = 1;
+                }
+                json!({"ok":true,"job":id,"status":"running"})
+            }
+        }
+    }
+    fn mcp_begin(&mut self, action: Action, session: Uuid, reply: Option<Sender<Value>>) {
+        let method = action.label();
         let work = match action {
+            Action::Verify { targets } => Work::Verify(operations::Verify::new(targets)),
+            Action::Organize { items, folder } => Work::Sort(Box::new(operations::Sort::new(items, folder))),
+            Action::RemoveScript { object, item, name } => Work::Remove(operations::Remove::new(object, item, name)),
+            Action::ConfirmRez { object, item } => Work::Confirm(install::Confirm { object, item, asked: None }),
             Action::Upload { spec, max_cost } => {
                 if self.mcp.root.trim().is_empty() || max_cost.is_some_and(|n| n < 0) {
-                    let _ = reply.send(error("set_import_folder_and_nonnegative_limit"));
+                    let reason = "set_import_folder_and_nonnegative_limit";
+                    if let Some(reply) = reply {
+                        let _ = reply.send(error(reason));
+                    } else {
+                        self.mcp_finish_run(Some(reason.into()));
+                    }
                     return;
                 }
                 Work::Import(Box::new(uploads::Import::new(self, spec, max_cost)))

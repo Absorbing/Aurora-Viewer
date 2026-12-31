@@ -971,6 +971,10 @@ pub fn inventory_rez(rez: &aurora_net::inventory::rez::RezInventory) -> ObjectUp
         | crate::ui::context::flags::OBJECT_COPY
         | crate::ui::context::flags::OBJECT_YOU_OWNER
         | if rez.selected { 1 << 1 } else { 0 };
+    // An offline inventory rez must carry the item's actual move right.
+    if rez.item.owner_mask & crate::world::inventory::actions::MOVE != 0 {
+        o.update_flags |= crate::ui::context::flags::OBJECT_MOVE;
+    }
     o
 }
 

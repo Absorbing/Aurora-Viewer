@@ -17,6 +17,24 @@ def rpc(method, params=None, ident=1):
 
 
 class Protocol(unittest.TestCase):
+    def test_install_and_poll_no_duplicate_dispatch(self):
+        plan = {"name": "Showroom", "packages": [{"name": "Floor", "item": "id", "position": [1, 2, 3]}]}
+        with patch.object(mcp, "exchange", side_effect=[{"ok": True, "job": "j"},
+                                                       {"ok": True, "report": {"status": "failed", "error": "placement_mismatch"}}]) as ex:
+            response = mcp.call("aurora_install", {"plan": plan})
+            job = json.loads(response["content"][0]["text"])["job"]
+            result = mcp.call("aurora_report", {"job": job})
+            self.assertEqual(json.loads(result["content"][0]["text"])["report"]["status"], "failed")
+            self.assertEqual([c.args[0] for c in ex.call_args_list], [{"type": "install", "plan": plan}, {"type": "report", "job": job}])
+
+    def test_no_implicit_cleanup_or_cancellation(self):
+        with patch.object(mcp, "exchange") as ex:
+            for op, args in [("remove_script", {"object": "id", "name": "Setup"}), ("cancel", {}),
+                             ("install", {"packages": []}), ("organize", {"items": []}), ("verify", {})]:
+                with self.assertRaises(ValueError):
+                    mcp.call("aurora_" + op, args)
+            ex.assert_not_called()
+
     def test_stdio(self):
         client = Path(__file__).with_name("aurora_mcp.py")
         calls = []

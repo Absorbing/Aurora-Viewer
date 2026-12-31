@@ -16,7 +16,7 @@ pub(super) struct Edit {
     before: Option<HashSet<Uuid>>,
 }
 
-fn point(app: &App, xyz: [f32; 3]) -> Result<Vec3, String> {
+pub(super) fn point(app: &App, xyz: [f32; 3]) -> Result<Vec3, String> {
     let p = Vec3::from_array(xyz);
     let region = app.world.main().ok_or("no_region")?;
     if !p.is_finite() || p.x < 0.0 || p.y < 0.0 || p.x >= region.heightmap.size_x as f32 || p.y >= region.heightmap.size_y as f32 {
@@ -324,6 +324,7 @@ impl Edit {
                 Ok(Step::Finish(json!({"ok":true,"object":object,"errors":errors})))
             }
             Action::Nearby { radius, offset } => nearby(app, radius.unwrap_or(64.0), offset.unwrap_or(0)),
+            Action::Folders { query, offset } => super::operations::folders(app, query.clone().unwrap_or_default(), offset.unwrap_or(0)),
             Action::Inventory { query, kind, offset } => {
                 inventory(app, query.as_deref().unwrap_or(""), kind.as_deref(), offset.unwrap_or(0))
             }

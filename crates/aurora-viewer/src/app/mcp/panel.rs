@@ -1,102 +1,549 @@
-//! Pairing and spending controls belong to the person in the viewer.
-use super::{App, code, wire};
-use crate::ui::widgets::{self, Floater};
+//! Session controls and package receipts stay usable while a job is running.
+use super::{
+    App, Panel, code,
+    reports::{Report, Row},
+    wire,
+};
+use crate::{
+    theme::Palette,
+    ui::widgets::{self, Floater},
+};
 use aurora_i18n::tr;
+use egui::{Align, Frame, Layout, RichText, Stroke, Ui, vec2};
+
+fn card(p: &Palette) -> Frame {
+    Frame::new()
+        .fill(p.field)
+        .corner_radius(8)
+        .stroke(Stroke::new(1., p.muted_dim.gamma_multiply(0.42)))
+        .inner_margin(13)
+}
+fn caption(ui: &mut Ui, p: &Palette, s: impl Into<String>) {
+    ui.label(RichText::new(s).size(12.5).color(p.muted));
+}
+fn heading(ui: &mut Ui, s: impl Into<String>) {
+    ui.label(RichText::new(s).strong().size(17.));
+}
+fn line(ui: &mut Ui, p: &Palette, key: impl Into<String>, value: impl Into<String>) {
+    ui.horizontal(|ui| {
+        caption(ui, p, key);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add(egui::Label::new(RichText::new(value).strong()).truncate());
+        });
+    });
+}
+fn meter(ui: &mut Ui, p: &Palette, ratio: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 5.), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 3, p.raised);
+    if ratio > 0. {
+        let mut fill = rect;
+        fill.set_width((rect.width() * ratio.min(1.)).max(3.));
+        ui.painter().rect_filled(fill, 3, p.violet_light);
+    }
+}
+// Draw the status symbol with strokes, independent of the user's fonts.
+fn mark(ui: &mut Ui, p: &Palette, status: &str, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
+    let c = rect.center();
+    let painter = ui.painter();
+    let color = match status {
+        "complete" => p.success,
+        "failed" => p.rose,
+        "cancelled" => p.amber,
+        "running" => p.violet_light,
+        _ => p.muted_dim,
+    };
+    painter.circle_filled(c, size * 0.48, color);
+    let pen = Stroke::new((size * 0.095).max(1.4), p.field);
+    let at = |x, y| c + vec2(x, y) * size;
+    match status {
+        "complete" => {
+            painter.line_segment([at(-0.2, 0.), at(-0.05, 0.15)], pen);
+            painter.line_segment([at(-0.05, 0.15), at(0.21, -0.14)], pen);
+        }
+        "failed" | "cancelled" => {
+            painter.line_segment([at(0., -0.23), at(0., 0.06)], pen);
+            painter.circle_filled(at(0., 0.21), pen.width * 0.55, p.field);
+        }
+        _ => {
+            painter.circle_filled(c, size * 0.2, p.field);
+        }
+    }
+}
+fn title(status: &str) -> String {
+    match status {
+        "complete" => tr!("mcp-done"),
+        "failed" => tr!("mcp-failed"),
+        "cancelled" => tr!("mcp-cancelled"),
+        _ => tr!("mcp-running"),
+    }
+    .to_string()
+}
+fn package(ui: &mut Ui, p: &Palette, row: &Row, n: usize, state: &str) {
+    let label = if row.done { "complete" } else { state };
+    let (rect, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), egui::Sense::click());
+    let id = ui.make_persistent_id(("mcp-row", n));
+    let mut expanded = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    if hit.clicked() {
+        expanded = !expanded;
+        ui.data_mut(|d| d.insert_temp(id, expanded));
+    }
+    if hit.hovered() || expanded {
+        ui.painter().rect_filled(rect, 5, p.raised);
+    }
+    let y = rect.center().y;
+    let x = rect.left();
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(egui::pos2(x + 5., y - 7.), vec2(14., 14.))));
+    mark(&mut child, p, label, 14.);
+    let paint = ui.painter();
+    let font = egui::FontId::proportional(13.);
+    let clip = rect.intersect(egui::Rect::from_min_max(rect.min, egui::pos2(rect.right() - 78., rect.bottom())));
+    paint.with_clip_rect(clip).text(
+        egui::pos2(x + 27., y),
+        egui::Align2::LEFT_CENTER,
+        format!("{}   {}", n + 1, row.name),
+        font.clone(),
+        p.ink,
+    );
+    let li = row.land_impact.map(|v| format!("{v:.1}")).unwrap_or_default();
+    paint.text(egui::pos2(rect.right() - 24., y), egui::Align2::RIGHT_CENTER, li, font, p.muted);
+    let c = egui::pos2(rect.right() - 11., y);
+    let d = if expanded { -1. } else { 1. };
+    for x in [-3., 3.] {
+        paint.line_segment([c + vec2(x, -1.5 * d), c + vec2(0., 1.5 * d)], Stroke::new(1.3, p.muted));
+    }
+    hit.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&row.name);
+    if expanded {
+        ui.indent(id, |ui| {
+            let [x, y, z] = row.position;
+            ui.monospace(format!("X {x:.2}    Y {y:.2}    Z {z:.2}"));
+            if let Some(object) = row.object
+                && ui.link(tr!("mcp-copy-id")).clicked()
+            {
+                ui.ctx().copy_text(object.to_string())
+            }
+            if row.faces > 0 {
+                line(ui, p, tr!("mcp-faces"), row.faces.to_string());
+            }
+            if !row.scripts.is_empty() {
+                line(ui, p, tr!("mcp-scripts"), row.scripts.len().to_string());
+            }
+            if !row.removed.is_empty() {
+                line(ui, p, tr!("mcp-removed"), row.removed.len().to_string());
+            }
+            if row.sorted > 0 {
+                line(ui, p, tr!("mcp-sorted"), row.sorted.to_string());
+            }
+            if row.reserved > 0 {
+                line(ui, p, tr!("mcp-spend"), format!("L$ {}", row.reserved));
+            }
+        });
+    }
+}
+
+fn receipt(ui: &mut Ui, p: &Palette, r: &Report) {
+    let done = r.packages.iter().filter(|v| v.done).count();
+    ui.vertical_centered(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.;
+        ui.add_space(4.);
+        mark(ui, p, &r.status, 35.);
+        ui.add_space(4.);
+        heading(ui, title(&r.status));
+        caption(
+            ui,
+            p,
+            format!(
+                "{}  ·  {}",
+                r.name,
+                tr!("mcp-progress", done = done.to_string(), total = r.packages.len().to_string())
+            ),
+        );
+        if r.demo {
+            ui.label(RichText::new(tr!("mcp-demo")).color(p.amber).size(12.));
+        }
+    });
+    if r.status == "running" {
+        meter(ui, p, done as f32 / r.packages.len() as f32);
+        line(ui, p, tr!("mcp-stage"), format!("{}  /  {}", r.packages[r.index].name, r.phase));
+    }
+    if let Some(error) = &r.error {
+        let reason = match error.as_str() {
+            "transform_denied" | "transform_refused" => tr!("mcp-transform-error").to_owned(),
+            "cancelled" => tr!("mcp-cancelled").to_owned(),
+            "user_editing_linkset" => tr!("mcp-edit-error").to_owned(),
+            "rez_identity_unconfirmed_check_world" | "ambiguous_rez_check_world" | "rez_properties_unavailable" => {
+                tr!("mcp-rez-error").to_owned()
+            }
+            "budget_exceeded" => tr!("mcp-cost-error").to_owned(),
+            "land_impact_missing" | "land_impact_unavailable" | "land_impact_timeout" => tr!("mcp-cost-unknown").to_owned(),
+            "placement_readback_unavailable" => tr!("mcp-position-error").to_owned(),
+            "placement_mismatch" => tr!("mcp-position-mismatch").to_owned(),
+            _ => error.replace('_', " "),
+        };
+        ui.colored_label(p.rose, format!("{}  /  {}", r.packages[r.index].name, reason))
+            .on_hover_text(error);
+        if let Some(errors) = r.detail.as_ref().and_then(|d| d["errors"].as_array()) {
+            for e in errors.iter().take(4) {
+                ui.monospace(e.as_str().unwrap_or_default());
+            }
+        }
+    }
+    ui.add_space(5.);
+    card(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        line(
+            ui,
+            p,
+            tr!("mcp-li"),
+            r.land_impact.map(|n| format!("{n:.1}")).unwrap_or_else(|| "–".into()),
+        );
+        widgets::divider(ui, p);
+        ui.spacing_mut().item_spacing.y = 1.;
+        for (n, row) in r.packages.iter().enumerate() {
+            package(
+                ui,
+                p,
+                row,
+                n,
+                if r.index == n && r.status != "complete" {
+                    &r.status
+                } else {
+                    "pending"
+                },
+            );
+        }
+    });
+    ui.spacing_mut().item_spacing.y = 3.;
+    caption(ui, p, tr!("mcp-inspect"));
+    ui.add_space(4.);
+    let total_removed: usize = r.packages.iter().map(|s| s.removed.len()).sum();
+    let total_sorted: usize = r.packages.iter().map(|s| s.sorted).sum();
+    if total_removed > 0 {
+        line(ui, p, tr!("mcp-removed"), total_removed.to_string());
+    }
+    if total_sorted > 0 {
+        line(
+            ui,
+            p,
+            tr!("mcp-sorted"),
+            format!("{}  ·  {total_sorted}", r.folder.as_deref().unwrap_or_default()),
+        );
+    }
+    if r.status != "running" {
+        ui.add_space(3.);
+        ui.horizontal(|ui| {
+            let (color, label) = match r.saved {
+                Some(true) => (p.success, tr!("mcp-saved")),
+                Some(false) => (p.amber, tr!("mcp-save-failed")),
+                None => (p.muted, tr!("mcp-saving")),
+            };
+            ui.colored_label(color, label);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.monospace(code(r.job));
+            });
+        });
+    }
+}
+fn builds(ui: &mut Ui, p: &Palette, s: &mut Panel) {
+    if let Some(id) = s.selected {
+        if let Some(r) = s.run.iter().map(|v| &v.report).chain(&s.archive.rows).find(|r| r.job == id) {
+            ui.push_id(id, |ui| receipt(ui, p, r));
+            return;
+        }
+        s.selected = None;
+    }
+    if s.run.is_none() && s.archive.rows.is_empty() {
+        ui.add_space(38.);
+        ui.vertical_centered(|ui| {
+            heading(ui, tr!("mcp-no-builds"));
+            caption(ui, p, tr!("mcp-no-builds-note"));
+        });
+        return;
+    }
+    heading(ui, tr!("mcp-receipts"));
+    for r in s.run.iter().map(|v| &v.report).chain(&s.archive.rows) {
+        let when = chrono::DateTime::from_timestamp_millis(r.started)
+            .map(|dt| dt.with_timezone(&chrono::Local).format("%d %b  %H:%M").to_string())
+            .unwrap_or_default();
+        let rect = card(p)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    mark(ui, p, &r.status, 20.);
+                    ui.strong(&r.name);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| caption(ui, p, when));
+                });
+                line(
+                    ui,
+                    p,
+                    title(&r.status),
+                    r.land_impact.map(|v| format!("{v:.1} LI")).unwrap_or_else(|| code(r.job)),
+                );
+            })
+            .response
+            .rect;
+        if ui
+            .interact(rect, ui.scope_id().with(r.job), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            s.selected = Some(r.job);
+        }
+    }
+}
+fn session(ui: &mut Ui, p: &Palette, s: &mut Panel) {
+    let online = s.server.is_some();
+    if let Some((id, _)) = s.pairing {
+        card(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                heading(ui, tr!("mcp-pending"));
+                ui.label(RichText::new(code(id)).monospace().size(27.).color(p.violet_pale));
+                caption(ui, p, tr!("mcp-match"));
+            });
+            ui.add_space(6.);
+            ui.horizontal(|ui| {
+                let size = vec2((ui.available_width() - ui.spacing().item_spacing.x) * 0.5, 32.);
+                if widgets::flat_button_sized(ui, p, tr!("mcp-deny").as_ref(), size).clicked() {
+                    s.pairing = None;
+                }
+                if widgets::primary_button_sized(ui, p, tr!("mcp-allow").as_ref(), size).clicked() {
+                    s.clients.push(id);
+                    s.pairing = None;
+                }
+            });
+        });
+    }
+    if online && s.clients.is_empty() && s.pairing.is_none() {
+        heading(ui, tr!("mcp-pair"));
+        caption(ui, p, tr!("mcp-wait"));
+    }
+    if !s.clients.is_empty() {
+        line(
+            ui,
+            p,
+            tr!("mcp-paired"),
+            s.clients.iter().map(|id| code(*id)).collect::<Vec<_>>().join("   "),
+        );
+    }
+    if !online {
+        caption(ui, p, tr!("mcp-summary"));
+    }
+    ui.add_space(6.);
+    card(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let available = if online { s.remaining } else { s.limit };
+        ui.horizontal(|ui| {
+            ui.strong(tr!("mcp-spend"));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if online {
+                    ui.label(RichText::new(format!("L$ {available}  /  {}", s.limit)).strong().color(p.teal));
+                } else {
+                    ui.add(egui::DragValue::new(&mut s.limit).prefix("L$ ").range(0..=i32::MAX));
+                }
+            });
+        });
+        if online && s.limit > 0 {
+            meter(ui, p, available as f32 / s.limit as f32);
+            caption(
+                ui,
+                p,
+                tr!("mcp-remaining", left = available.to_string(), limit = s.limit.to_string()),
+            );
+        } else if s.limit == 0 {
+            caption(ui, p, tr!("mcp-no-spend"));
+        } else {
+            caption(ui, p, tr!("mcp-limit"));
+        }
+        widgets::divider(ui, p);
+        ui.strong(tr!("mcp-assets"));
+        if online {
+            if s.root.trim().is_empty() {
+                caption(ui, p, tr!("mcp-no-folder"));
+            } else {
+                ui.add(egui::Label::new(&s.root).truncate()).on_hover_text(&s.root);
+            }
+        } else {
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 102.).max(80.);
+                ui.add(
+                    egui::TextEdit::singleline(&mut s.root)
+                        .desired_width(w)
+                        .hint_text(tr!("mcp-no-folder")),
+                )
+                .on_hover_text(tr!("mcp-folder"));
+                if ui.add_enabled(s.picker.is_none(), egui::Button::new(tr!("mcp-browse"))).clicked() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    s.picker = Some(rx);
+                    let ctx = ui.ctx().clone();
+                    let title = tr!("mcp-assets").to_string();
+                    let _ = std::thread::Builder::new().name("mcp-choose-folder".into()).spawn(move || {
+                        let _ = tx.send(rfd::FileDialog::new().set_title(title).pick_folder());
+                        ctx.request_repaint();
+                    });
+                }
+            });
+        }
+        widgets::divider(ui, p);
+        ui.horizontal(|ui| {
+            ui.strong(tr!("mcp-port"));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if online {
+                    ui.monospace(format!("127.0.0.1:{}", s.port));
+                } else {
+                    ui.add(egui::DragValue::new(&mut s.port).range(1024..=65535));
+                    ui.monospace("127.0.0.1");
+                }
+            });
+        });
+    });
+    ui.add_space(5.);
+    caption(ui, p, tr!("mcp-allow-note"));
+    if !online {
+        ui.add_space(6.);
+        widgets::divider(ui, p);
+        ui.strong(tr!("mcp-pair"));
+        caption(ui, p, tr!("mcp-connect-help"));
+    }
+    if online {
+        caption(ui, p, tr!("mcp-warning"));
+    }
+    if s.failed {
+        ui.colored_label(p.rose, tr!("mcp-bind-failed"));
+    }
+}
 
 impl App {
-    pub(in crate::app) fn mcp_window(&mut self, ctx: &egui::Context, p: &crate::theme::Palette) {
+    pub(in crate::app) fn mcp_window(&mut self, ctx: &egui::Context, p: &Palette) {
         if !self.panels.mcp {
             return;
         }
         let agent = self.world.agent_id;
         let ready = self.mcp_ready();
-        let mut stopping = false;
-        let panel = &mut self.mcp;
-        let work = crate::ui::layout::work_area(ctx);
-        let pos = egui::pos2(work.left() + 60.0, work.top() + 70.0);
-        Floater::new("mcp", tr!("mcp-title"), pos, egui::vec2(440.0, 470.0)).show(ctx, p, &mut self.panels.mcp, |ui| {
-            if panel.server.is_none() {
-                ui.label(tr!("mcp-summary"));
-                ui.horizontal(|ui| {
-                    ui.label(tr!("mcp-port"));
-                    ui.add(egui::DragValue::new(&mut panel.port).range(1024..=65535));
-                });
-                ui.horizontal(|ui| {
-                    ui.label(tr!("mcp-limit"));
-                    ui.add(egui::DragValue::new(&mut panel.limit).range(0..=i32::MAX));
-                });
-                ui.label(tr!("mcp-folder"));
-                ui.add(egui::TextEdit::singleline(&mut panel.root).desired_width(f32::INFINITY));
-                if panel.failed {
-                    ui.label(tr!("mcp-bind-failed"));
+        let restricted = !ready || self.world.rlva.has("showinv");
+        let s = &mut self.mcp;
+        if let Some(rx) = &s.picker {
+            match rx.try_recv() {
+                Ok(path) => {
+                    if let Some(path) = path {
+                        s.root = path.to_string_lossy().to_string()
+                    }
+                    s.picker = None;
                 }
-                ui.add_enabled_ui(ready, |ui| {
-                    if widgets::primary_button_sized(ui, p, tr!("mcp-start"), egui::vec2(180.0, 32.0)).clicked() {
-                        match wire::Server::start(panel.port, ctx.clone()) {
-                            Ok(server) => {
-                                panel.history.clear();
-                                panel.started = std::time::SystemTime::now();
-                                panel.remaining = panel.limit;
-                                panel.agent = agent;
-                                panel.server = Some(server);
-                                panel.failed = false;
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => s.picker = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let work = crate::ui::layout::work_area(ctx);
+        let pos = egui::pos2(work.left() + 60., work.top() + 56.);
+        let mut window = Floater::new("mcp", tr!("mcp-title"), pos, vec2(464., 632.)).margin(egui::Margin::same(16));
+        window.min_size = vec2(370., 340.);
+        let (mut stop, mut cancel) = (false, false);
+        window.show(ctx, p, &mut self.panels.mcp, |ui| {
+            let online = s.server.is_some();
+            let (color, label) = if !online {
+                (p.muted, tr!("mcp-offline"))
+            } else if s.clients.is_empty() {
+                (p.amber, tr!("mcp-listening"))
+            } else {
+                (p.success, tr!("mcp-connected"))
+            };
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(vec2(14., 20.), egui::Sense::hover());
+                ui.painter().circle_filled(dot.center(), 4.5, color);
+                ui.label(RichText::new(label).strong().size(15.));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if online && s.tab != 0 {
+                        if ui.small_button(tr!("mcp-stop")).clicked() {
+                            stop = true;
+                        }
+                    } else {
+                        caption(ui, p, tr!("mcp-local"));
+                    }
+                });
+            });
+            ui.add_space(8.);
+            widgets::stretched_tabs(
+                ui,
+                p,
+                &mut s.tab,
+                &[(tr!("mcp-session"), true), (tr!("mcp-builds"), true), (tr!("mcp-activity"), true)],
+            );
+            ui.add_space(8.);
+            let detail = s.tab == 1 && s.selected.is_some();
+            let footer = if detail || s.tab == 0 { 52. } else { 1. };
+            let h = (ui.available_height() - footer).max(80.);
+            egui::ScrollArea::vertical()
+                .id_salt(("mcp-body", s.tab, s.selected))
+                .max_height(h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.;
+                    match s.tab {
+                        0 => session(ui, p, s),
+                        1 if restricted => caption(ui, p, tr!("mcp-locked")),
+                        1 => builds(ui, p, s),
+                        _ => {
+                            if let Some(job) = &s.job {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.strong(job.method);
+                                });
                             }
-                            Err(_) => panel.failed = true,
+                            if s.history.is_empty() {
+                                caption(ui, p, tr!("mcp-no-events"));
+                            }
+                            for line in &s.history {
+                                ui.monospace(line);
+                                widgets::divider(ui, p);
+                            }
                         }
                     }
                 });
-                return;
-            }
-            ui.horizontal(|ui| {
-                ui.strong(format!("127.0.0.1:{}", panel.port));
-                if ui.button(tr!("mcp-stop")).clicked() {
-                    stopping = true;
+            ui.add_space(9.);
+            let size = vec2(ui.available_width(), 35.);
+            if s.tab == 0 {
+                if online {
+                    stop = widgets::danger_button_sized(ui, p, tr!("mcp-stop").as_ref(), size).clicked();
+                } else {
+                    ui.add_enabled_ui(ready && s.picker.is_none() && s.run.is_none(), |ui| {
+                        if widgets::primary_button_sized(ui, p, tr!("mcp-start").as_ref(), size).clicked() {
+                            match wire::Server::start(s.port, ctx.clone()) {
+                                Ok(server) => {
+                                    s.history.clear();
+                                    s.started = std::time::SystemTime::now();
+                                    s.remaining = s.limit;
+                                    s.agent = agent;
+                                    s.server = Some(server);
+                                    s.failed = false;
+                                }
+                                Err(_) => s.failed = true,
+                            }
+                        }
+                    });
                 }
-            });
-            if stopping {
-                return;
-            }
-            ui.label(tr!(
-                "mcp-remaining",
-                left = panel.remaining.to_string(),
-                limit = panel.limit.to_string()
-            ));
-            ui.label(tr!("mcp-warning"));
-            widgets::divider(ui, p);
-            if let Some((session, _)) = panel.pairing {
-                ui.label(tr!("mcp-match"));
+            } else if detail {
                 ui.horizontal(|ui| {
-                    ui.monospace(code(session));
-                    if ui.button(tr!("mcp-allow")).clicked() {
-                        panel.clients.push(session);
-                        panel.pairing = None;
+                    let running = s.run.as_ref().is_some_and(|r| Some(r.report.job) == s.selected);
+                    let width = if running {
+                        (size.x - ui.spacing().item_spacing.x) * 0.5
+                    } else {
+                        size.x
+                    };
+                    if running && widgets::danger_button_sized(ui, p, tr!("mcp-cancel").as_ref(), vec2(width, size.y)).clicked() {
+                        cancel = true;
                     }
-                    if ui.button(tr!("mcp-deny")).clicked() {
-                        panel.pairing = None;
+                    if widgets::primary_button_sized(ui, p, tr!("mcp-back").as_ref(), vec2(width, size.y)).clicked() {
+                        s.selected = None;
                     }
                 });
-            } else if panel.clients.is_empty() {
-                ui.label(tr!("mcp-wait"));
             }
-            for client in &panel.clients {
-                ui.monospace(format!("{}   {}", tr!("mcp-paired"), code(*client)));
-            }
-            widgets::divider(ui, p);
-            ui.strong(tr!("mcp-activity"));
-            if let Some(job) = &panel.job {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.monospace(format!("{}   {}", code(job.session), job.method));
-                });
-            }
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for line in &panel.history {
-                    ui.monospace(line);
-                }
-            });
         });
-        if stopping {
-            self.mcp_stop();
+        if cancel {
+            self.mcp_cancel()
+        }
+        if stop {
+            self.mcp_stop()
         }
     }
 }

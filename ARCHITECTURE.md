@@ -2868,6 +2868,13 @@ remain in progress.
 ## `aurora-viewer` in detail
 
 The opt-in local MCP panel lives in `app/mcp.rs` and `app/mcp/panel.rs`.
+`app/mcp/install.rs` turns a package manifest into a queue of individual
+operations. It checks the source item of a new root before making edits.
+`operations.rs` checks task inventory before and after script removal,
+matches folder edits by request ID and matches fresh GetObjectCost replies
+by capability tag. The final pass measures all distinct world roots together.
+`reports.rs` stores one receipt per run, scoped by account, inventory root
+and demo mode. The report excludes the pairing secret and script source.
 `scripts/aurora_mcp.py` is the stdio transport started by each client.
 `app/mcp/wire.rs` accepts bounded, single-call messages on IPv4 loopback.
 Pairing, session budget and the current job belong to the viewer. The

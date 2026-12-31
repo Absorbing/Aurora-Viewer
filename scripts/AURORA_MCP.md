@@ -107,6 +107,91 @@ rejected by the grid. Inspect the result or capture another view.
 A timeout or lost connection can mean that a write was sent. Check the
 world and inventory before retrying. Uncertain fees remain reserved.
 
+## Package installation
+
+The **Session** tab controls pairing, the upload budget and the asset
+folder. **Builds** shows running and recent installations. Expand a package
+for its target, object ID and operation counts. **Activity** lists tool
+calls. Closing the panel lets the current build continue.
+
+| Tool | What to send |
+| --- | --- |
+| `aurora_folders` | Optional `query` and `offset`. Lists loaded writable destinations in pages of 50. |
+| `aurora_organize` | An array of up to 128 inventory `items` and a `folder`. An empty array finds or creates just the folder. The count excludes items already in the destination. |
+| `aurora_remove_script` | The prim `object`, task `item` and exact `name` from `aurora_contents`. Removes that script and checks its absence. This can permanently delete the only copy. |
+| `aurora_verify` | An array of `targets`. Each has a distinct world root `object` and optional expected `position`, `rotation` and `scale`. The result includes observed transforms, individual land impacts and the sum. |
+| `aurora_install` | A `plan` with a name and 1 to 64 packages. Returns a `job` UUID immediately. |
+| `aurora_report` | Omit arguments to list recent jobs. Pass `job` for details. Poll until `report.status` is `complete`, `failed` or `cancelled`. A successful report lookup can describe a failed job. |
+| `aurora_cancel` | The initiating client can pass `job` to stop further steps. The viewer user can always stop the build from its report. |
+
+Example arguments for `aurora_install` using a mesh file and a previously
+uploaded inventory object. Replace the example UUIDs and positions before
+running it. Quote unfamiliar uploads first.
+
+```json
+{
+  "plan": {
+    "name": "Showroom",
+    "max_cost": 80,
+    "folder": {"name": "Showroom assets"},
+    "packages": [
+      {
+        "name": "Entrance",
+        "mesh": {"kind": "mesh", "path": "Entrance_HIGH.dae", "physics": "Entrance_PHYSICS.dae"},
+        "position": [120, 110, 25],
+        "rotation": [0, 0, 0, 1],
+        "faces": [{"face": 0, "kind": "material", "item": "9169813c-9656-46ce-9c61-92fc7d074848"}],
+        "scripts": [{"name": "Initialise", "source": "default { state_entry() { llSetText(\"Welcome\", <1,1,1>, 1.0); } }", "setup_ms": 3000}]
+      },
+      {
+        "name": "Desk",
+        "item": "5b848b51-ab74-408f-b852-1a31027e3a1a",
+        "position": [122, 114, 25]
+      }
+    ]
+  }
+}
+```
+
+Each package specifies one source. Use `mesh` for a mesh upload spec,
+`item` for a copyable object in inventory or `object` for an existing
+editable world root. Every package needs a position in region metres.
+Rotation uses x, y, z, w. Scale sets the root prim's dimensions in metres.
+The upload cap applies across the whole plan and defaults to zero.
+The session limit also applies. Pre-upload materials and textures with
+`aurora_upload` and use their inventory IDs in `faces`. Faces and scripts
+target the root. Use the individual tools for child prims.
+
+Scripts remain installed unless you give a `setup_ms` delay of 500 to
+60000 milliseconds. That requests cleanup of the exact new task item
+after the delay and placement check. The delay starts after the running
+status is confirmed. It cannot prove the script finished its own work.
+For scripts with uncertain timing, leave them installed and verify their
+effects before calling `aurora_remove_script`. To remove an existing setup
+script, supply `remove` entries with both `item` and `name` on the package.
+
+Use a folder of `{"id":"folder UUID"}` or `{"name":"Assets"}` with an
+optional `parent` UUID. The second form finds or creates a child under
+that parent, defaulting to the inventory root. A destination moves the
+source items, uploads and additional inventory UUIDs specified in each
+package's `sort` list. Omit the folder to leave inventory where it is.
+
+The installer requires the rezzed object's properties to match the inventory
+item and owner. A grid that omits that identity can leave a rezzed object
+requiring manual inspection. A position must match within 5 cm, rotation
+within about 1 degree and root size within 1 cm per axis. The final check
+requests fresh object updates on the live grid, compares observed poses
+and requests fresh land impact. Texture submissions and script side effects require separate
+visual checks. Never retry a partial build without inspecting its report.
+Cancellation stops future actions. It cannot undo charges, restore scripts
+or recall operations already sent.
+
+One JSON report per installation is written under the viewer account's
+`mcp/<inventory root UUID>` folder. The UI loads the 30 most recent
+reports. Older files remain on disk. The offline demo uses `mcp-demo`.
+Reports may contain object names, locations, UUIDs and compiler diagnostics.
+The UI marks a report as session-only if saving failed.
+
 ## Offline checks
 
 Run `python -B scripts/test_aurora_mcp.py -v` for the companion with a
@@ -125,3 +210,9 @@ an editable object. Verify that edits to its root or children return
 `AURORA_DEMO_SYNTAX_ERROR` to simulate a compiler diagnostic. Correct it
 using the returned task item. The demo simulates the compile response.
 Real compilation, fees and simulator permissions require in-world validation.
+
+For an automated offline run, also set `AURORA_DEMO_MCP=install` and
+`AURORA_DEMO_MEDIA_PACK=declined` in the demo environment. The viewer
+installs three synthetic packages and opens their report. The scenario
+never starts a listening socket. Use `AURORA_DEMO_MCP=panel` for the
+initial Session tab.

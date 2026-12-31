@@ -72,6 +72,43 @@ tool("screenshot", "Capture a world-only PNG without moving the user's camera. E
      dict(eye=POS, target=POS, width=U32, height=U32, fov_degrees=NUM), "eye target")
 
 
+def array(schema, count, minimum=0):
+    return {"type": "array", "items": schema, "maxItems": count, "minItems": minimum}
+
+
+FOLDER = schema(dict(id=UUID, name=TEXT, parent=UUID))
+SETUP = schema(dict(name=TEXT, source=TEXT, setup_ms={"type": "integer", "minimum": 500, "maximum": 60000}),
+               "name source")
+CLEANUP = schema(dict(item=UUID, name=TEXT), "item name")
+FACE = schema(dict(item=UUID, kind=choice("texture", "material"), face={**U32, "maximum": 255}), "face item kind")
+TARGET = schema(dict(object=UUID, position=POS, rotation=vector(4), scale=POS), "object")
+PACKAGE = schema(dict(name=TEXT, position=POS, rotation=vector(4), scale=POS, item=UUID, object=UUID,
+                      mesh={**ASSET, "properties": {**ASSET["properties"], "kind": choice("mesh")}},
+                      faces=array(FACE, 64), scripts=array(SETUP, 16), remove=array(CLEANUP, 16), sort=array(UUID, 96)),
+                 "name position")
+PLAN = schema(dict(name=TEXT, max_cost=U32, folder=FOLDER, packages=array(PACKAGE, 64, 1)), "name packages")
+tool("folders", "Find loaded writable inventory folders. Use the id, parent and name to disambiguate. Pages of 50.",
+     dict(query=STR, offset=U32))
+tool("organize", "Move up to 128 inventory items. Use folder {id} or {name, parent?} to find or create one folder. "
+     "Parent defaults to inventory root. An empty list just resolves the folder.", dict(items=array(UUID, 128), folder=FOLDER),
+     "items folder")
+tool("remove_script", "Remove only a specific setup script from a prim. Requires exact task item ID and name. "
+     "Checks a fresh listing before and after. This is destructive. Never guess a script to remove.",
+     dict(object=UUID, item=UUID, name=TEXT), "object item name")
+tool("verify", "Check distinct world roots against optional expected position, quaternion and scale. "
+     "Requests fresh simulator land impact and totals it once per root.", dict(targets=array(TARGET, 64, 1)), "targets")
+tool("install", "Start an asynchronous package installation. Poll aurora_report with the returned job. "
+     "Each package requires one of item (copyable object), mesh (upload spec), or object (existing root), and a region position. "
+     "max_cost bounds all uploads and defaults to zero. faces and scripts apply to the root. "
+     "Scripts persist unless setup_ms explicitly requests timed cleanup after placement. remove requires exact task IDs. "
+     "With folder {id} or {name,parent?}, sort the source inventory items plus explicit sort IDs. "
+     "Stops at the first failure. Check the report before any retry.", dict(plan=PLAN), "plan")
+tool("report", "List recent builds or get a job's status, package details, placement results and any failure. "
+     "Check report.status for running, complete, cancelled or failed.", dict(job=UUID))
+tool("cancel", "Stop further actions of your own installation. Operations already sent can still finish.",
+     dict(job=UUID), "job")
+
+
 def exchange(action):
     request = json.dumps({"session": SESSION, "action": action}, allow_nan=False, ensure_ascii=False).encode() + b"\n"
     if len(request) > LIMIT:

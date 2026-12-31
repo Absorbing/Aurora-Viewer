@@ -4716,6 +4716,7 @@ impl App {
         self.object_export = Default::default();
         self.cancel_unused_originals();
         self.particle_editor = Default::default();
+        self.mcp_finish_run(Some("logout".into()));
         self.mcp = Default::default();
         self.particle_inject = Default::default();
         self.portal_drop = None;
@@ -5227,6 +5228,9 @@ impl App {
             return;
         }
         if let NetEvent::InventoryEdited { request, result } = ev {
+            if self.mcp_sort_reply(request, &result) {
+                return;
+            }
             if self.toolbar_ui.notecards.folders_created(request, &result) {
                 if let Ok(reply) = result {
                     self.world.inventory.remove(&reply.removed);
@@ -5539,6 +5543,7 @@ impl App {
                 }
             }
             NetEvent::CapReply { tag, result } => {
+                self.mcp_cost_reply(tag, &result);
                 self.area_search_feed.on_cost_reply(tag, &result);
                 self.build.on_cap_reply(&mut self.world, tag, result);
                 for (object, version) in self.build.ui.media_refused.drain(..) {
@@ -9032,6 +9037,11 @@ impl App {
         let covered = matches!(self.screen, Screen::Loading { .. }) || self.tp_overlay.as_ref().is_some_and(|o| o.end.is_none());
         self.hold_picks();
         while let Ok((sent, ev)) = self.net.events.try_recv() {
+            if let NetEvent::ObjectUpdates { handle, objects } = &ev
+                && Some(*handle) == self.world.main_region
+            {
+                self.mcp_observe_roots(sent, objects);
+            }
             // Bind this account's transcript folder before `world.apply_received`
             // opens `chat_log` or runs auto-import: the account on this grid,
             // the grid of its folders (`sync_chat_log` gives the same one to

@@ -314,6 +314,9 @@ simulator's physics.
 - **MCP control** under World lets a paired local client build while you
   continue using the viewer. Set an upload folder and a shared session
   budget, check the pairing code and stop access from the same window.
+  Builds tracks each package through installation and shows the measured
+  land impact, inventory moves and setup scripts removed. Expand any row
+  for coordinates and a copyable object ID. Saved reports reopen here.
   See the [local MCP setup and tool reference](../scripts/AURORA_MCP.md).
 
 - **LiveMesh**: see your Blender or Maya mesh in the viewer while you edit it, with

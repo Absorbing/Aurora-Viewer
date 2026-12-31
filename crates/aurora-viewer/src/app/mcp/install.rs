@@ -1,0 +1,465 @@
+//! A plan is a bounded, ordered queue of the same operations available to a paired client.
+//! It never retries a write. Only an observed, matching rez can be edited automatically.
+use super::{
+    Action, App, Step, Surface, objects,
+    operations::{Folder, Target, valid_name},
+    reports::{Report, Row},
+};
+use crate::imports::mcp::Spec;
+use glam::{Quat, Vec3};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashSet, VecDeque},
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Plan {
+    name: String,
+    #[serde(default)]
+    max_cost: i32,
+    folder: Option<Folder>,
+    packages: Vec<Package>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Package {
+    name: String,
+    item: Option<Uuid>,
+    mesh: Option<Spec>,
+    object: Option<Uuid>,
+    position: [f32; 3],
+    rotation: Option<[f32; 4]>,
+    scale: Option<[f32; 3]>,
+    #[serde(default)]
+    faces: Vec<Face>,
+    #[serde(default)]
+    scripts: Vec<Script>,
+    #[serde(default)]
+    remove: Vec<Cleanup>,
+    #[serde(default)]
+    sort: Vec<Uuid>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Face {
+    face: u8,
+    item: Uuid,
+    kind: Surface,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Script {
+    name: String,
+    source: String,
+    setup_ms: Option<u64>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cleanup {
+    item: Uuid,
+    name: String,
+}
+
+enum Task {
+    Upload(Box<Spec>),
+    Rez,
+    Confirm,
+    Place,
+    Apply(Face),
+    Insert(Script),
+    Check,
+    Remove(Cleanup),
+    Sort,
+    Finish,
+    Final,
+}
+
+pub(super) struct Run {
+    pub session: Uuid,
+    pub region: Option<(u32, u32)>,
+    pub report: Report,
+    queue: VecDeque<(usize, Task)>,
+    folder: Option<Folder>,
+    setup: Vec<(usize, Cleanup)>,
+    delay: Option<(String, u64)>,
+    until: Instant,
+    cap: i32,
+}
+
+impl Plan {
+    fn validate(&self) -> Result<(), String> {
+        if !valid_name(&self.name)
+            || !(1..=64).contains(&self.packages.len())
+            || self.max_cost < 0
+            || self.folder.as_ref().is_some_and(|d| !d.valid())
+        {
+            return Err("invalid_plan_name_size_folder_or_limit".into());
+        }
+        let mut roots = HashSet::new();
+        for p in &self.packages {
+            if !valid_name(&p.name)
+                || [p.item.is_some(), p.mesh.is_some(), p.object.is_some()]
+                    .into_iter()
+                    .filter(|b| *b)
+                    .count()
+                    != 1
+                || p.item.is_some_and(|id| id.is_nil())
+                || p.object.is_some_and(|id| id.is_nil() || !roots.insert(id))
+                || p.mesh.as_ref().is_some_and(|s| !s.is_mesh())
+                || !Vec3::from_array(p.position).is_finite()
+                || p.rotation
+                    .is_some_and(|r| !(1e-10..f32::MAX).contains(&Quat::from_array(r).length_squared()))
+                || p.scale.is_some_and(|s| s.iter().any(|n| !n.is_finite() || *n <= 0.0))
+                || p.scripts.len() > 16
+                || p.remove.len() > 16
+                || p.faces.len() > 64
+                || p.sort.len() > 96
+                || (!p.sort.is_empty() && self.folder.is_none())
+            {
+                return Err("invalid_package_source_or_geometry".into());
+            }
+            let mut names = HashSet::new();
+            for s in &p.scripts {
+                if !valid_name(&s.name)
+                    || !names.insert(&s.name)
+                    || s.source.trim().is_empty()
+                    || s.source.contains('\0')
+                    || s.source.len() > aurora_net::scripts::MAX_SOURCE
+                    || s.setup_ms.is_some_and(|n| !(500..=60000).contains(&n))
+                {
+                    return Err("invalid_package_script".into());
+                }
+            }
+            if p.remove
+                .iter()
+                .any(|s| !valid_name(&s.name) || s.item.is_nil() || !names.insert(&s.name))
+            {
+                return Err("invalid_cleanup_identity".into());
+            }
+        }
+        Ok(())
+    }
+    pub fn start(self, app: &App, session: Uuid) -> Result<Run, String> {
+        self.validate()?;
+        // Reject obvious defects across the entire plan before the first paid action.
+        for p in &self.packages {
+            objects::point(app, p.position)?;
+            if p.scale
+                .is_some_and(|v| app.world.prim_limits().clamp3(Vec3::from_array(v)) != Vec3::from_array(v))
+            {
+                return Err("invalid_scale".into());
+            }
+            if let Some(object) = p.object {
+                let idx = objects::editable(app, object)?;
+                if app.world.objects.get(idx).is_none_or(|o| o.parent_id != 0) {
+                    return Err("expected_world_root".into());
+                }
+            }
+            if p.mesh.is_some() && app.mcp.root.trim().is_empty() {
+                return Err("set_import_folder".into());
+            }
+            if let Some(id) = p.item {
+                let it = app.world.inventory.items.get(&id).ok_or("unknown_object_item")?;
+                if it.asset_type != 6 || !crate::build::contents_drop::copyable(it, app.world.agent_id) {
+                    return Err("copyable_object_item_required".into());
+                }
+            }
+            if p.sort
+                .iter()
+                .chain(p.faces.iter().map(|f| &f.item))
+                .any(|id| !app.world.inventory.items.contains_key(id))
+            {
+                return Err("unknown_package_item".into());
+            }
+        }
+        let mut queue = VecDeque::new();
+        let mut report = Report::new(self.name, app.demo);
+        for (i, p) in self.packages.into_iter().enumerate() {
+            let mut add = |task| queue.push_back((i, task));
+            if let Some(mesh) = p.mesh {
+                add(Task::Upload(Box::new(mesh)))
+            }
+            if p.object.is_none() {
+                add(Task::Rez);
+                add(Task::Confirm)
+            }
+            add(Task::Place);
+            for face in p.faces {
+                add(Task::Apply(face))
+            }
+            for script in p.scripts {
+                add(Task::Insert(script))
+            }
+            add(Task::Check);
+            for c in p.remove {
+                add(Task::Remove(c))
+            }
+            if self.folder.is_some() {
+                add(Task::Sort)
+            }
+            add(Task::Finish);
+            let mut items = p.sort;
+            if let Some(item) = p.item {
+                items.push(item)
+            }
+            report.packages.push(Row {
+                name: p.name,
+                object: p.object,
+                item: p.item,
+                items,
+                position: p.position,
+                rotation: p.rotation,
+                scale: p.scale,
+                ..Default::default()
+            });
+        }
+        queue.push_back((report.packages.len() - 1, Task::Final));
+        Ok(Run {
+            session,
+            region: app.world.main_origin(),
+            report,
+            queue,
+            folder: self.folder,
+            delay: None,
+            setup: Vec::new(),
+            until: Instant::now(),
+            cap: self.max_cost,
+        })
+    }
+}
+
+fn uuid(value: &Value) -> Result<Uuid, String> {
+    value
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .filter(|v: &Uuid| !v.is_nil())
+        .ok_or_else(|| "missing_result_id".to_owned())
+}
+impl Run {
+    pub fn next(&mut self, app: &App) -> Result<Option<Action>, String> {
+        if self.region != app.world.main_origin() || !app.mcp_ready() {
+            return Err("world_changed_or_restricted".into());
+        }
+        if Instant::now() < self.until {
+            return Ok(None);
+        }
+        let Some((i, task)) = self.queue.pop_front() else {
+            return Err("empty_install_queue".into());
+        };
+        self.report.index = i;
+        let row = &mut self.report.packages[i];
+        let obj = || row.object.ok_or("missing_object");
+        let item = || row.item.ok_or("missing_item");
+        let action = match task {
+            Task::Upload(spec) => Action::Upload {
+                spec: *spec,
+                max_cost: Some(self.cap),
+            },
+            Task::Rez => Action::Rez {
+                item: item()?,
+                position: row.position,
+            },
+            Task::Confirm => Action::ConfirmRez {
+                object: obj()?,
+                item: item()?,
+            },
+            Task::Place => Action::Transform {
+                object: obj()?,
+                position: Some(row.position),
+                rotation: row.rotation,
+                scale: row.scale,
+            },
+            Task::Apply(f) => Action::Apply {
+                object: obj()?,
+                item: f.item,
+                face: f.face,
+                kind: f.kind,
+            },
+            Task::Insert(s) => {
+                self.delay = s.setup_ms.map(|ms| (s.name.clone(), ms));
+                Action::Script {
+                    object: obj()?,
+                    name: s.name,
+                    source: s.source,
+                    item: None,
+                }
+            }
+            Task::Check => Action::Verify {
+                targets: vec![row.target()?],
+            },
+            Task::Remove(c) => Action::RemoveScript {
+                object: obj()?,
+                item: c.item,
+                name: c.name,
+            },
+            Task::Sort => {
+                row.items.sort_unstable();
+                row.items.dedup();
+                if row.items.is_empty() {
+                    return Ok(None);
+                }
+                Action::Organize {
+                    items: row.items.clone(),
+                    folder: self.folder.clone().ok_or("missing_folder")?,
+                }
+            }
+            Task::Finish => {
+                row.done = true;
+                return Ok(None);
+            }
+            Task::Final => Action::Verify {
+                targets: self.report.packages.iter().map(Row::target).collect::<Result<Vec<Target>, _>>()?,
+            },
+        };
+        self.report.phase = action.label().into();
+        Ok(Some(action))
+    }
+
+    pub fn accept(&mut self, method: &str, result: &Value) -> Result<bool, String> {
+        let i = self.report.index;
+        let r = &mut self.report.packages[i];
+        if method == "upload" {
+            let held = result["reserved"].as_i64().unwrap_or(0) as i32;
+            self.cap = self.cap.saturating_sub(held);
+            r.reserved = held;
+            if let Some(items) = result["items"].as_array() {
+                r.items.extend(items.iter().filter_map(|it| uuid(it).ok()));
+            }
+        }
+        if result["ok"] != true {
+            self.report.detail = Some(result.clone());
+            return Err(result["error"].as_str().unwrap_or("step_failed").to_string());
+        }
+        match method {
+            "upload" => {
+                r.item = Some(uuid(&result["item"])?);
+            }
+            "rez" => r.object = Some(uuid(&result["object"])?),
+            "script" => {
+                let item = uuid(&result["item"])?;
+                r.scripts.push(item);
+                if let Some((name, ms)) = self.delay.take() {
+                    self.setup.push((i, Cleanup { item, name }));
+                    self.until = Instant::now() + Duration::from_millis(ms);
+                }
+            }
+            "remove_script" => r.removed.push(uuid(&result["removed"])?),
+            "organize" => {
+                let id = uuid(&result["folder"])?;
+                self.folder = Some(Folder::existing(id));
+                r.folder = Some(id);
+                r.sorted = result["count"].as_u64().unwrap_or(0) as usize;
+                self.report.folder = result["name"].as_str().map(str::to_string);
+            }
+            "apply" => r.faces += 1,
+            "verify" if self.queue.is_empty() => {
+                let poses = result["objects"].as_array().ok_or("missing_final_check")?;
+                if poses.len() != self.report.packages.len() {
+                    return Err("missing_final_check".into());
+                }
+                for (row, pose) in self.report.packages.iter_mut().zip(poses) {
+                    if Some(uuid(&pose["object"])?) != row.object {
+                        return Err("object_changed".into());
+                    }
+                    row.land_impact = Some(pose["land_impact"].as_f64().ok_or("missing_cost")?);
+                    row.observed = Some(pose.clone());
+                }
+                self.report.land_impact = Some(result["land_impact"].as_f64().ok_or("missing_cost")?);
+                return Ok(true);
+            }
+            "verify" => {
+                r.land_impact = result["land_impact"].as_f64();
+                for (n, cleanup) in self.setup.drain(..).rev() {
+                    self.queue.push_front((n, Task::Remove(cleanup)))
+                }
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+}
+
+pub(super) struct Confirm {
+    pub object: Uuid,
+    pub item: Uuid,
+    pub asked: Option<Instant>,
+}
+impl Confirm {
+    pub fn poll(&mut self, app: &mut App) -> Result<Step, String> {
+        let idx = objects::editable(app, self.object)?;
+        let o = app.world.objects.get(idx).ok_or("unknown_object")?;
+        if let Some(props) = app.build.props.get(&self.object).filter(|p| p.full) {
+            if props.item_id != self.item || props.owner_id != app.world.agent_id || o.parent_id != 0 {
+                return Err("rez_identity_unconfirmed_check_world".into());
+            }
+            return Ok(Step::Finish(json!({"ok":true,"object":self.object})));
+        }
+        if let Some(t) = self.asked {
+            if t.elapsed() > Duration::from_secs(10) {
+                return Err("rez_properties_unavailable".into());
+            }
+        } else {
+            self.asked = Some(Instant::now());
+            for cmd in app.build.prim_properties_query(&app.world, o.key) {
+                app.send(cmd);
+            }
+        }
+        Ok(Step::Wait)
+    }
+}
+
+// Deterministic offline exercise of the same queue. It never starts a listener,
+// approves a client, reads a manifest from disk or contacts a live region.
+impl App {
+    pub(super) fn mcp_demo_install(&mut self) {
+        let Ok(mode) = std::env::var("AURORA_DEMO_MCP") else { return };
+        if !self.demo || self.mcp.run.is_some() || self.mcp.job.is_some() || self.mcp.server.is_some() {
+            return;
+        }
+        self.panels.mcp = true;
+        if mode != "install" {
+            return;
+        }
+        let item = Uuid::from_u128(8100);
+        if !self.world.inventory.items.contains_key(&item) {
+            crate::world::inventory::demo::seed(&mut self.world.inventory, self.world.agent_id);
+        }
+        let texture = Uuid::from_u128(8104);
+        let p = self.world.agent.position;
+        let pos = |x: f32| (p + Vec3::new(x, 3., 0.)).to_array();
+        let plan = json!({"name":"Aurora Plaza","folder":{"name":"Plaza inventory"},"packages":[
+            {"name":"Information desk","item":item,"position":pos(-1.5),
+             "scripts":[{"name":"Plaza setup","source":"default { state_entry() { } }","setup_ms":500}]},
+            {"name":"Display stand","item":item,"position":pos(0.0),
+             "faces":[{"face":0,"kind":"texture","item":texture}],"sort":[texture]},
+            {"name":"Welcome board","item":item,"position":pos(1.5)}
+        ]});
+        if let Ok(plan) = serde_json::from_value(plan) {
+            let result = self.mcp_install(plan, Uuid::new_v4());
+            log::info!("MCP offline exercise: {result}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn plan_requires_one_source_and_explicit_cleanup_identity() {
+        let obj = Uuid::new_v4();
+        let mut p = json!({"name":"Bay A","object":obj,"position":[1,2,3]});
+        let valid = |p: Value| serde_json::from_value::<Plan>(json!({"name":"Store","packages":[p]})).is_ok_and(|p| p.validate().is_ok());
+        assert!(valid(p.clone()));
+        p["item"] = json!(Uuid::new_v4());
+        assert!(!valid(p.clone()));
+        p["item"] = Value::Null;
+        p["remove"] = json!([{"name":"Setup"}]);
+        assert!(!valid(p.clone()));
+        p["remove"] = json!([{"name":"Setup","item":Uuid::new_v4()}]);
+        assert!(valid(p));
+    }
+}
