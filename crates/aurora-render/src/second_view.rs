@@ -22,11 +22,16 @@ use crate::types::{DrawCmd, DrawLists};
 use glam::{Mat4, Vec3};
 use std::sync::Arc;
 
+/// Width, height and packed RGBA8.
+pub type Picture = (u32, u32, Vec<u8>);
+
 /// What the viewer asks the second camera to draw this frame: where it
 /// looks from, its projection (reverse-Z infinite, as the window's) and
 /// the size of the picture in pixels.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct SecondViewJob {
+    /// One-shot world-only image. Never falls back to the main window.
+    pub readback: Option<std::sync::mpsc::Sender<Picture>>,
     pub view: Mat4,
     pub proj: Mat4,
     pub eye: Vec3,
@@ -313,7 +318,9 @@ pub(crate) fn packet(main: &FramePacket, job: &SecondViewJob) -> FramePacket {
         equirect: None,
         histogram: None,
         thumbnail: None,
-        second_view: None,
+        // render_second_view goes straight to render_view. Only that exact
+        // sub-frame can fulfil this request.
+        second_view: job.readback.as_ref().map(|_| job.clone()),
         present_gate: None,
         motion_cut: main.motion_cut,
         // (each renderer moves its weather memory once, the window's from

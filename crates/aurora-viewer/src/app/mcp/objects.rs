@@ -1,0 +1,469 @@
+//! A separate BuildTool owns the agent's selection. Revalidate the whole
+//! linkset on every poll, including while waiting for properties.
+use super::{Action, App, Step, Surface, Work};
+use crate::build::{self, BuildTool, EditMode, SelectType, materials::GltfUpdate};
+use crate::world::inventory::actions;
+use aurora_net::{NetCommand, build::BuildCmd};
+use glam::{Quat, Vec3};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use uuid::Uuid;
+
+pub(super) struct Edit {
+    action: Action,
+    tool: Option<Box<BuildTool>>,
+    linked: bool,
+    before: Option<HashSet<Uuid>>,
+}
+
+fn point(app: &App, xyz: [f32; 3]) -> Result<Vec3, String> {
+    let p = Vec3::from_array(xyz);
+    let region = app.world.main().ok_or("no_region")?;
+    if !p.is_finite() || p.x < 0.0 || p.y < 0.0 || p.x >= region.heightmap.size_x as f32 || p.y >= region.heightmap.size_y as f32 {
+        return Err("invalid_region_position".into());
+    }
+    Ok(p)
+}
+
+fn locked(app: &App, idx: usize) -> bool {
+    let world = &app.world;
+    let selected = app.build.selection.iter().filter_map(|key| world.objects.index_of(key));
+    let scripts = app
+        .script_editors
+        .documents
+        .iter()
+        .filter_map(|doc| world.objects.index_of_uuid(&doc.target.object));
+    overlaps(world, idx, selected.chain(scripts))
+}
+
+fn overlaps(world: &crate::world::World, idx: usize, mut editing: impl Iterator<Item = usize>) -> bool {
+    let root = build::root_of(world, idx);
+    editing.any(|i| build::root_of(world, i) == root)
+}
+
+fn space(w: &crate::world::World, idx: usize) -> &'static str {
+    match build::select_type(w, idx) {
+        SelectType::World => "region",
+        SelectType::Attachment => "attachment",
+        SelectType::Hud => "hud",
+    }
+}
+
+fn allowed(app: &App, idx: usize) -> bool {
+    let w = &app.world;
+    w.objects.get(idx).is_some_and(|o| {
+        !o.is_avatar()
+            && !o.full_id.is_nil()
+            && Some(o.key.region) == w.main_region
+            && !o.is_client_preview()
+            && !w.rlva_locked_attachment(idx)
+            && build::selectable(w, idx)
+            && app.build.can_modify(w, idx)
+    })
+}
+
+pub(super) fn editable(app: &App, id: Uuid) -> Result<usize, String> {
+    let idx = app.world.objects.index_of_uuid(&id).ok_or("unknown_object")?;
+    if !allowed(app, idx) {
+        return Err("modify_denied".into());
+    }
+    if locked(app, idx) {
+        return Err("user_editing_linkset".into());
+    }
+    Ok(idx)
+}
+
+fn inventory(app: &App, query: &str, kind: Option<&str>, offset: usize) -> Result<Step, String> {
+    let filter = match kind {
+        None => None,
+        Some("texture") => Some(0),
+        Some("object") => Some(6),
+        Some("mesh") => Some(49),
+        Some("script") => Some(10),
+        Some("material") => Some(57),
+        _ => return Err("invalid_inventory_kind".into()),
+    };
+    if query.len() > 256 || app.world.rlva.has("showinv") {
+        return Err("inventory_query_refused".into());
+    }
+    let query = query.to_lowercase();
+    let items: Vec<Value> = app
+        .world
+        .inventory
+        .items
+        .values()
+        .filter(|it| filter.is_none_or(|kind| kind == it.asset_type))
+        .filter(|it| query.is_empty() || it.name.to_lowercase().contains(&query))
+        .skip(offset)
+        .take(50)
+        .map(|it| json!({"item":it.id,"name":it.name,"type":it.asset_type,"folder":it.parent}))
+        .collect();
+    Ok(Step::Finish(json!({"ok":true,"items":items,"loaded_only":true})))
+}
+
+fn nearby(app: &App, radius: f32, offset: usize) -> Result<Step, String> {
+    if !(1.0..=512.0).contains(&radius) {
+        return Err("invalid_radius".into());
+    }
+    let w = &app.world;
+    let objects: Vec<_> = w
+        .objects
+        .iter()
+        .filter(|(_, o)| {
+            if o.parent_id == 0 {
+                o.position.distance(w.agent.position) <= radius
+            } else {
+                w.objects
+                    .parent_of(o)
+                    .and_then(|parent| w.objects.get(parent))
+                    .is_some_and(|avatar| avatar.is_avatar() && avatar.full_id == w.agent_id)
+            }
+        })
+        .filter(|(i, _)| allowed(app, *i))
+        .skip(offset)
+        .take(50)
+        .map(|(i, o)| {
+            json!({"object":o.full_id,"name":app.build.props.get(&o.full_id).map(|p|&p.name),
+            "space":space(w,i),"position":o.position.to_array(),"user_editing":locked(app,i)})
+        })
+        .collect();
+    Ok(Step::Finish(json!({"ok":true,"objects":objects})))
+}
+
+fn inspect(app: &App, id: Uuid) -> Result<Step, String> {
+    let idx = app
+        .world
+        .objects
+        .index_of_uuid(&id)
+        .filter(|&i| allowed(app, i))
+        .ok_or("unknown_or_denied")?;
+    let w = &app.world;
+    let o = w.objects.get(idx).ok_or("unknown_object")?;
+    let root = build::root_of(w, idx);
+    let members: Vec<_> = build::family(w, root)
+        .into_iter()
+        .filter_map(|i| w.objects.get(i))
+        .filter(|p| !p.is_avatar())
+        .map(|p| p.full_id)
+        .collect();
+    let (pos, rot) = build::worn_edit_values(w, idx)
+        .or_else(|| crate::scene::Scene::object_transform(w, idx, std::time::Instant::now(), 0).map(|(p, r, _)| (p, r)))
+        .ok_or("object_not_ready")?;
+    let mesh = o.visual_volume().sculpt.filter(|s| s.is_mesh());
+    let faces = match mesh {
+        Some(m) => app.scene.meshes.face_count(&m.texture),
+        None => Some(app.build.num_faces(w, idx)),
+    };
+    Ok(Step::Finish(json!({
+        "ok":true,"object":id,"root":w.objects.get(root).map(|p| p.full_id),"space":space(w,idx),
+        "name":app.build.props.get(&id).map(|p|&p.name),
+        "user_editing":locked(app,idx),"members":members,"position":pos.to_array(),"rotation":rot.to_array(),
+        "scale":o.scale.to_array(),"faces":faces,"modify":app.build.can_modify(w, idx)
+    })))
+}
+
+fn individual(app: &App, idx: usize, linked: bool) -> Result<Box<BuildTool>, String> {
+    let mut tool = Box::<BuildTool>::default();
+    let key = app.world.objects.get(idx).ok_or("unknown_object")?.key;
+    tool.selection_linked = linked;
+    tool.selection.push(key);
+    Ok(tool)
+}
+
+fn flush(app: &mut App, tool: &mut BuildTool) {
+    for cmd in tool.out.drain(..) {
+        app.send(cmd);
+    }
+}
+
+fn apply(app: &mut App, id: Uuid, item: Uuid, face: u8, kind: Surface) -> Result<Step, String> {
+    let idx = editable(app, id)?;
+    let mut tool = individual(app, idx, true)?;
+    tool.refresh_selection_face_counts(&app.world, |id| app.scene.meshes.face_count(id));
+    if !tool.face_count_known(&app.world, idx) {
+        return Ok(Step::Wait);
+    }
+    let o = app.world.objects.get(idx).ok_or("unknown_object")?;
+    if usize::from(face) >= tool.num_faces(&app.world, idx) {
+        return Err("invalid_face".into());
+    }
+    let Some(tf) = o.te.as_deref().and_then(|te| te.faces.get(usize::from(face))) else {
+        return Ok(Step::Wait);
+    };
+    let inv = &app.world.inventory;
+    let item = actions::original(inv, item)
+        .and_then(|key| inv.items.get(&key))
+        .ok_or("unknown_item")?;
+    let compatible = match kind {
+        Surface::Texture => actions::texture_asset(inv, item.id).is_some(),
+        Surface::Material => item.asset_type == 57,
+    };
+    if !compatible || item.asset_id.is_nil() {
+        return Err("wrong_or_unavailable_inventory_asset".into());
+    }
+    if build::texture_copy::requires_contents(inv, item, app.world.agent_id) {
+        return Err("item_requires_interactive_transfer".into());
+    }
+    let (item, asset) = (item.id, item.asset_id);
+    let unchanged = matches!(kind, Surface::Texture) && tf.texture == asset;
+    tool.faces.insert(o.key, vec![face]);
+    if tool.sel_te(&app.world) != [(idx, face)] {
+        return Err("face_selection_changed".into());
+    }
+    tool.admit_item(&mut app.world, item, &[idx])?;
+    match kind {
+        Surface::Texture => tool.edit_faces(&mut app.world, |tf, _, _| tf.texture = asset),
+        Surface::Material => app.build.gltf_update(
+            &mut app.world,
+            vec![GltfUpdate {
+                object: idx,
+                face,
+                asset: Some(asset),
+                over: None,
+            }],
+        ),
+    }
+    flush(app, &mut tool);
+    if matches!(kind, Surface::Material) {
+        // Keep capability tags in the viewer's shared reply table.
+        app.flush_build();
+    }
+    Ok(Step::Finish(
+        json!({"ok":true,"object":id,"face":face,"item":item,"submitted":!unchanged}),
+    ))
+}
+
+fn transform(
+    app: &mut App,
+    id: Uuid,
+    position: Option<[f32; 3]>,
+    rotation: Option<[f32; 4]>,
+    scale: Option<[f32; 3]>,
+) -> Result<Step, String> {
+    let idx = editable(app, id)?;
+    let child = idx != build::root_of(&app.world, idx);
+    let position = if build::select_type(&app.world, idx) == SelectType::World {
+        position.map(|p| point(app, p)).transpose()?
+    } else {
+        let local = position.map(Vec3::from_array);
+        if local.is_some_and(|p| !p.is_finite() || p.length() > 64.0) {
+            return Err("invalid_attachment_position".into());
+        }
+        local
+    };
+    let scale = scale.map(Vec3::from_array);
+    let rotation = rotation.map(Quat::from_array);
+    if position.is_none() && scale.is_none() && rotation.is_none() {
+        return Err("empty_transform".into());
+    }
+    if scale.is_some_and(|s| !s.is_finite() || app.world.prim_limits().clamp3(s) != s)
+        || rotation.is_some_and(|q| !q.is_finite() || !q.length_squared().is_finite() || q.length_squared() < 1e-10)
+    {
+        return Err("invalid_scale_or_rotation".into());
+    }
+    let mode = if scale.is_some() { EditMode::Stretch } else { EditMode::Move };
+    if !build::can_transform(&app.world, idx, child, mode) {
+        return Err("transform_denied".into());
+    }
+    let mut tool = individual(app, idx, child)?;
+    let mut settings = app.settings.build.clone();
+    settings.edit_linked = child;
+    tool.set_transform(&mut app.world, &settings, position, scale, rotation.map(|q| q.normalize()), true);
+    let sent = tool.out.iter().any(|c| matches!(c, NetCommand::Build(BuildCmd::Transform { .. })));
+    flush(app, &mut tool);
+    if !sent {
+        return Err("transform_refused".into());
+    }
+    Ok(Step::Finish(json!({"ok":true,"object":id,"submitted":true})))
+}
+
+impl Edit {
+    pub(super) fn new(action: Action) -> Self {
+        Self {
+            action,
+            tool: None,
+            linked: false,
+            before: None,
+        }
+    }
+
+    pub(super) fn release(&mut self, app: &mut App) {
+        if let Some(mut tool) = self.tool.take() {
+            // A human may have selected an object during a link operation.
+            tool.selection
+                .retain(|key| app.world.objects.index_of(key).is_some_and(|i| !locked(app, i)));
+            tool.deselect_all(&app.world);
+            flush(app, &mut tool);
+        }
+    }
+
+    pub(super) fn poll(&mut self, app: &mut App) -> Result<Step, String> {
+        match &self.action {
+            Action::ScriptErrors { object } => {
+                let idx = app
+                    .world
+                    .objects
+                    .index_of_uuid(object)
+                    .filter(|&i| allowed(app, i))
+                    .ok_or("unknown_or_denied")?;
+                let id = app.world.objects.get(idx).ok_or("unknown_object")?.full_id;
+                let errors: Vec<_> = app
+                    .world
+                    .script_debug
+                    .lines
+                    .iter()
+                    .rev()
+                    .filter(|line| {
+                        line.time >= app.mcp.started
+                            && line.source == id
+                            && matches!(line.kind, crate::world::ChatKind::Object(aurora_net::ChatType::Debug))
+                    })
+                    .take(25)
+                    .map(|line| &line.text)
+                    .collect();
+                Ok(Step::Finish(json!({"ok":true,"object":object,"errors":errors})))
+            }
+            Action::Nearby { radius, offset } => nearby(app, radius.unwrap_or(64.0), offset.unwrap_or(0)),
+            Action::Inventory { query, kind, offset } => {
+                inventory(app, query.as_deref().unwrap_or(""), kind.as_deref(), offset.unwrap_or(0))
+            }
+            Action::Inspect { object } => inspect(app, *object),
+            Action::Apply { object, item, face, kind } => apply(app, *object, *item, *face, *kind),
+            Action::Transform {
+                object,
+                position,
+                rotation,
+                scale,
+            } => transform(app, *object, *position, *rotation, *scale),
+            Action::Rez { item, position } => {
+                if app.build.creation_pending() {
+                    return Err("user_rezzing_check_world".into());
+                }
+                let target = point(app, *position)?;
+                if let Some(before) = &self.before {
+                    let mut created = app
+                        .world
+                        .objects
+                        .iter()
+                        .filter(|(_, o)| {
+                            Some(o.key.region) == app.world.main_region
+                                && o.parent_id == 0
+                                && o.update_flags & build::FLAGS_CREATE_SELECTED != 0
+                                && !before.contains(&o.full_id)
+                        })
+                        .map(|(_, o)| (o.full_id, o.position));
+                    let Some((id, pos)) = created.next() else { return Ok(Step::Wait) };
+                    if created.next().is_some() || pos.distance(target) > 16.0 {
+                        return Err("ambiguous_rez_check_world".into());
+                    }
+                    let Step::Finish(mut result) = inspect(app, id)? else {
+                        return Ok(Step::Wait);
+                    };
+                    result["candidate"] = json!(true);
+                    return Ok(Step::Finish(result));
+                }
+                let inv = &app.world.inventory;
+                let key = actions::original(inv, *item).ok_or("unknown_item")?;
+                let item = inv.items.get(&key).ok_or("unknown_item")?;
+                if !build::contents_drop::copyable(item, app.world.agent_id) || !app.world.rlva_can_rez(None) {
+                    return Err("copyable_object_and_rez_permission_required".into());
+                }
+                let command = crate::app::inventory_drag::mcp_rez(
+                    &app.world,
+                    key,
+                    app.camera.position,
+                    target,
+                    app.settings.build.rez_under_land_group,
+                )?;
+                self.before = Some(app.world.objects.iter().map(|(_, o)| o.full_id).collect());
+                Ok(Step::send(NetCommand::Build(command)))
+            }
+            Action::Link { objects } => {
+                if objects.len() < 2 || objects.len() > 256 || objects.iter().collect::<HashSet<_>>().len() != objects.len() {
+                    return Err("distinct_roots_required".into());
+                }
+                let ids = objects.iter().map(|&id| editable(app, id)).collect::<Result<Vec<_>, _>>()?;
+                if self.linked {
+                    return if ids.iter().all(|&idx| build::root_of(&app.world, idx) == ids[0]) {
+                        Ok(Step::Finish(json!({"ok":true,"root":objects[0],"linked":objects})))
+                    } else {
+                        Ok(Step::Wait)
+                    };
+                }
+                if ids
+                    .iter()
+                    .any(|&i| i != build::root_of(&app.world, i) || build::select_type(&app.world, i) != SelectType::World)
+                {
+                    return Err("modifiable_roots_required".into());
+                }
+                let Some(tool) = &mut self.tool else {
+                    let mut tool = Box::<BuildTool>::default();
+                    if !tool.select_many(&mut app.world, &app.settings.build, &ids) || tool.selection.len() != ids.len() {
+                        return Err("selection_refused".into());
+                    }
+                    self.tool = Some(tool);
+                    return Ok(Step::Wait);
+                };
+                if !tool
+                    .selection
+                    .iter()
+                    .zip(&ids)
+                    .all(|(key, &i)| app.world.objects.index_of(key) == Some(i))
+                {
+                    return Err("object_changed".into());
+                }
+                tool.refresh_link_geometry(&app.world, &app.scene);
+                if !tool.can_link(&app.world) {
+                    return Ok(Step::Wait);
+                }
+                tool.link(&mut app.world);
+                self.linked = tool.out.iter().any(|c| matches!(c, NetCommand::Build(BuildCmd::Link { .. })));
+                if !self.linked {
+                    return Err("link_refused".into());
+                }
+                Ok(Step::Wait)
+            }
+            _ => Err("invalid_operation".into()),
+        }
+    }
+}
+
+impl App {
+    pub(in crate::app) fn mcp_link_props(&mut self, props: &[aurora_net::build::ObjectProps]) {
+        if let Some(Work::Object(edit)) = self.mcp.job.as_mut().map(|job| &mut job.work)
+            && let Some(tool) = &mut edit.tool
+        {
+            tool.merge_properties(props.to_vec());
+        }
+    }
+
+    pub(super) fn mcp_flush_link(&mut self) {
+        let commands = match self.mcp.job.as_mut().map(|job| &mut job.work) {
+            Some(Work::Object(Edit { tool: Some(tool), .. })) => std::mem::take(&mut tool.out),
+            _ => return,
+        };
+        for cmd in commands {
+            self.send(cmd);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editing_a_child_locks_the_root_and_siblings_but_not_other_objects() {
+        let mut w = crate::world::World::new(std::sync::Arc::new(crate::scene::avatar::AvatarLibrary::load()));
+        for event in crate::demo::events().into_iter().chain(crate::demo::hud::events()) {
+            w.apply(event);
+        }
+        let root = w.objects.index_of_uuid(&crate::demo::hud::object(31, false).full_id).unwrap();
+        let child = build::family(&w, root)[1];
+        let avatar = w.objects.index_of_uuid(&w.agent_id).unwrap();
+        assert!(overlaps(&w, root, [child].into_iter()));
+        assert!(overlaps(&w, child, [root].into_iter()));
+        assert!(!overlaps(&w, avatar, [child].into_iter()));
+        assert!(!overlaps(&w, child, std::iter::empty()));
+    }
+}

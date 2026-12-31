@@ -341,6 +341,7 @@ mod login_favorites;
 mod login_start;
 mod lost_textures;
 mod marketplace_listings;
+mod mcp;
 mod media_pack;
 mod money_tracker;
 mod monitor;
@@ -1237,6 +1238,7 @@ pub struct App {
     /// is, its window, the picture that window showed last frame, and the
     /// view asked of the renderer this frame.
     second_camera: crate::camera::second::SecondCamera,
+    mcp: mcp::Panel,
     second_camera_ui: ui::second_camera::SecondCameraUi,
     /// The vehicle instruments' session state (app/vehicle_hud.rs).
     vehicle_hud: vehicle_hud::VehicleHud,
@@ -2922,6 +2924,7 @@ impl App {
             landmark_folders_checked: u64::MAX,
             hover_height_ui: Default::default(),
             second_camera: Default::default(),
+            mcp: Default::default(),
             second_camera_ui: Default::default(),
             vehicle_hud: Default::default(),
             second_camera_picture: None,
@@ -3592,7 +3595,7 @@ impl App {
                 return;
             }
             if let NetCommand::UploadMesh { request, .. } = &cmd {
-                if let Some(upload) = self.imports.demo_mesh_request() {
+                if let Some(upload) = self.mcp_demo_mesh(*request).or_else(|| self.imports.demo_mesh_request()) {
                     self.demo_asset_upload(*request, upload);
                 }
                 return;
@@ -4713,6 +4716,7 @@ impl App {
         self.object_export = Default::default();
         self.cancel_unused_originals();
         self.particle_editor = Default::default();
+        self.mcp = Default::default();
         self.particle_inject = Default::default();
         self.portal_drop = None;
         self.portal_journey = None;
@@ -5035,12 +5039,20 @@ impl App {
             return;
         }
         if let NetEvent::MeshQuoted { request, result } = ev {
-            self.imports.mesh_quoted(request, result);
+            if let Some(imports) = self.mcp_imports(request) {
+                imports.mesh_quoted(request, result);
+            } else {
+                self.imports.mesh_quoted(request, result);
+            }
             return;
         }
         if let NetEvent::AssetUploaded { request, result } = ev {
             if !self.demo {
                 self.send(NetCommand::RequestBalance);
+            }
+            if self.mcp_imports(request).is_some() {
+                self.mcp_receipt(request, result);
+                return;
             }
             if self.photo_owns_upload(request) {
                 self.photo_uploaded(result);
@@ -5398,6 +5410,9 @@ impl App {
             return;
         }
         if let NetEvent::ScriptSaved { request, target, result } = ev {
+            if self.mcp_script_reply(request, target, &result) {
+                return;
+            }
             if self.particle_inject.owns(request) {
                 self.particle_script_uploaded(request, result);
                 return;
@@ -5479,6 +5494,7 @@ impl App {
         }
         match ev {
             NetEvent::ObjectProperties(props) => {
+                self.mcp_link_props(&props);
                 let area_reads: HashSet<_> = props
                     .iter()
                     .filter(|p| p.full && self.area_search_feed.expects(&p.object_id))
@@ -12970,6 +12986,7 @@ impl App {
             }
             event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
         }
+        self.mcp_tick();
         let locked = self.session_locked();
         // the window's state on Wayland has two readers, the mute when
         // minimised and gaming mode's rate out of sight: while both are off
@@ -15634,6 +15651,7 @@ impl App {
                 scene_paused,
                 self.camera.position,
                 self.second_camera_job
+                    .as_ref()
                     .map(|job| (job.eye, crate::scene::particles::pixel_meter_ratio(job.size[1] as f32, job.fov_y))),
                 pixel_meter_ratio,
                 max_particles,
@@ -17262,7 +17280,7 @@ impl App {
             gfx.renderer.set_rain_surfaces(raining);
         }
         // the second camera's view, drawn after this frame
-        gfx.renderer.second_view = self.second_camera_job;
+        gfx.renderer.second_view = self.second_camera_job.take();
         // HUD and UI demand are now known. A skipped frame leaves the
         // reductions in the streamer for a fresh eligibility check.
         let textures = &mut self.scene.textures;
@@ -25366,6 +25384,7 @@ impl App {
                 self.movelock_window(&ctx, &p);
                 self.follow_window(&ctx, &p);
                 self.second_camera_window(&ctx, &p);
+                self.mcp_window(&ctx, &p);
                 // (over the Avatar Studio's stage, `studio_overlay` draws them)
                 if !self.avatar_studio.active {
                     self.studio_lights(&ctx, projector);

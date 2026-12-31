@@ -31,6 +31,7 @@ pub mod land_impact;
 mod live;
 pub mod local;
 pub mod maps;
+pub(crate) mod mcp;
 pub mod mesh;
 pub mod permissions;
 pub mod persistence;

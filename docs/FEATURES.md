@@ -311,6 +311,11 @@ simulator's physics.
 
 ## Creator tools
 
+- **MCP control** under World lets a paired local client build while you
+  continue using the viewer. Set an upload folder and a shared session
+  budget, check the pairing code and stop access from the same window.
+  See the [local MCP setup and tool reference](../scripts/AURORA_MCP.md).
+
 - **LiveMesh**: see your Blender or Maya mesh in the viewer while you edit it, with
   nothing uploaded. Rigged meshes follow your own avatar, with their weights,
   shape keys and materials; static meshes and linksets become local objects

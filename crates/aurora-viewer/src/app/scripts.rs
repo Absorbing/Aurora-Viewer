@@ -564,6 +564,13 @@ impl App {
         }
     }
 
+    pub(super) fn mcp_can_save_script(&self, target: ScriptTarget) -> bool {
+        self.world.rlva_can_save_script(target.object)
+            && self
+                .script_info(target)
+                .is_some_and(|info| info.can_edit && !aurora_net::scripts::is_slua_item(info.flags))
+    }
+
     fn script_info(&self, target: ScriptTarget) -> Option<ScriptInfo> {
         if target.object.is_nil() {
             let inv = &self.world.inventory;

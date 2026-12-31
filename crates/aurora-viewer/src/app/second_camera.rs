@@ -45,6 +45,13 @@ impl App {
     /// its window is closed or cannot show our avatar.
     pub(super) fn second_camera_frame(&mut self, now: Instant, dt: f32) {
         self.second_camera_job = None;
+        if !self.panels.second_camera
+            && self.second_camera_unavailable().is_none()
+            && let Some(job) = self.mcp_camera()
+        {
+            self.second_camera_job = Some(job);
+            return;
+        }
         let picture = self.second_camera_picture.filter(|_| self.panels.second_camera);
         let subject = match (picture, self.second_camera_unavailable()) {
             (Some(_), None) => self.second_camera_subject(now),
@@ -57,6 +64,7 @@ impl App {
         };
         let shot = self.second_camera.follow(&subject, picture.aspect, dt);
         self.second_camera_job = Some(aurora_render::second_view::SecondViewJob {
+            readback: None,
             view: shot.view(),
             proj: shot.proj(picture.aspect),
             eye: shot.eye,
@@ -69,6 +77,7 @@ impl App {
     /// The frustum of this frame's second view, for the CPU culling.
     pub(super) fn second_camera_planes(&self) -> Option<[glam::Vec4; 6]> {
         self.second_camera_job
+            .as_ref()
             .map(|job| crate::scene::CullView::frustum_planes(job.proj * job.view))
     }
 

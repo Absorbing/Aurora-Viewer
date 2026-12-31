@@ -1858,6 +1858,9 @@ pub(super) fn main_menus(ui: &mut egui::Ui, p: &Palette, panels: &mut Panels, st
         if menu::command(ui, p, "toolbar-command-director").item("movie", aurora_i18n::tr!("toolbar-command-director")) {
             super::widgets::toggle_floater(ui.ctx(), super::director::WINDOW, &mut panels.director);
         }
+        if menu::command(ui, p, "mcp-title").check("plug", aurora_i18n::tr!("mcp-title"), panels.mcp, true) {
+            super::widgets::toggle_floater(ui.ctx(), "mcp", &mut panels.mcp);
+        }
         // Aurora's own: our avatar seen by a camera of its own
         if menu::command(ui, p, "second-camera-title").check(
             "device-cctv-filled",

@@ -16649,8 +16649,8 @@ impl Backend {
             equirect: _,
             histogram,
             thumbnail,
-            // (taken by `render_frame` before the frame)
-            second_view: _,
+            // The main frame has already handed its job to the second view.
+            second_view,
             // (taken by `render` before the frame)
             present_gate: _,
             motion_cut,
@@ -16659,6 +16659,9 @@ impl Backend {
             rt: rt_faces,
         } = packet;
         let external_output = output.is_some();
+        let second_readback = second_view
+            .and_then(|job| job.readback)
+            .filter(|_| self.external && external_output);
         // (a sub-frame before its shutter's last carries no film frame:
         // only the last is read back, shutter.rs)
         self.film_reads.begin(match wanted {
@@ -24733,9 +24736,9 @@ impl Backend {
             self.rlva_overlays = None;
         }
         // Vision restrictions also apply to photos without the viewer UI.
-        if wanted == Some(Capture::Scene) {
+        if wanted == Some(Capture::Scene) || second_readback.is_some() {
             let source = self.ui_blur.as_ref().map_or(surface_tex.texture(), |blur| &blur.source);
-            capture = self.encode_capture(&mut encoder, source, false);
+            capture = self.encode_capture(&mut encoder, source, second_readback.is_some());
         } else if matches!(wanted, Some(Capture::Film(_, None, _))) && self.config.usage.contains(wgpu::TextureUsages::COPY_SRC) {
             // a live film's frame: the same view, read back without a wait
             let source = self.ui_blur.as_ref().map_or(surface_tex.texture(), |blur| &blur.source);
@@ -25323,6 +25326,34 @@ impl Backend {
         // again or says why
         let photo = self.snapshot_window.is_some();
         stats.video_memory_full |= photo && self.oom.targets;
+        if let Some(tx) = second_readback
+            && let Some((buffer, w, h, row)) = capture.take()
+            && !self.oom.targets
+            && !rejected
+            && !draw_rejected
+        {
+            // The usual device polls drive the callback. Never wait on a
+            // fence in the main loop, or consume a user's snapshot.
+            let bgra = matches!(
+                self.config.format,
+                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+            );
+            let read = buffer.clone();
+            buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+                if result.is_ok()
+                    && let Ok(bytes) = read.get_mapped_range(..)
+                {
+                    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+                    for src in bytes.chunks_exact(row as usize).take(h as usize) {
+                        for px in src[..w as usize * 4].as_chunks::<4>().0 {
+                            let [r, g, b, _] = *px;
+                            rgba.extend_from_slice(&if bgra { [b, g, r, 255] } else { [r, g, b, 255] });
+                        }
+                    }
+                    let _ = tx.send((w, h, rgba));
+                }
+            });
+        }
         let captured = capture
             .filter(|_| !(photo && (self.oom.targets || rejected)))
             .and_then(|capture| self.read_capture(capture, f.cutout));

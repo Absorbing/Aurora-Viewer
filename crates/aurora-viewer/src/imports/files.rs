@@ -114,6 +114,7 @@ pub(super) fn read(path: &Path) -> Result<Vec<u8>, AssetError> {
     } else {
         (256 * 1024 * 1024, AssetError::TooLarge("import file"))
     };
+    super::mcp::check_source(path)?;
     note_read(path);
     let file = File::open(path).map_err(|_| AssetError::invalid("file cannot be opened"))?;
     if (wav || mp3) && file.metadata().is_ok_and(|metadata| metadata.len() > limit) {
@@ -133,6 +134,7 @@ fn read_image(path: &Path) -> Result<Vec<u8>, AssetError> {
     // A large uncompressed local source is still a valid 1K/2K upload.
     // Reserve fallibly, including when the file grows while being read;
     // format and pixel-layout validation belongs to import_texture::decode.
+    super::mcp::check_source(path)?;
     note_read(path);
     let mut file = File::open(path).map_err(|_| AssetError::invalid("file cannot be opened"))?;
     let size = file
@@ -162,6 +164,7 @@ fn read_mesh(path: &Path) -> Result<Vec<u8>, AssetError> {
 }
 
 fn read_document(path: &Path, external: bool) -> Result<Vec<u8>, AssetError> {
+    super::mcp::check_source(path)?;
     note_read(path);
     let mut file = File::open(path).map_err(|_| AssetError::invalid("file cannot be opened"))?;
     let size = file

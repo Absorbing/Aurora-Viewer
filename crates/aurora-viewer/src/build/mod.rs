@@ -3260,6 +3260,10 @@ impl BuildTool {
         self.pending_create = Some((Instant::now(), flagged));
     }
 
+    pub(crate) fn creation_pending(&self) -> bool {
+        self.pending_create.is_some()
+    }
+
     fn pick_up_created(&mut self, world: &mut World, s: &BuildSettings) {
         let Some((at, known)) = &self.pending_create else {
             return;

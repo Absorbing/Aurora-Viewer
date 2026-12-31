@@ -312,6 +312,7 @@ pub struct Panels {
     /// The second camera (View › Second camera, toolbar `second_camera`):
     /// our avatar seen by a camera of its own (ui/second_camera.rs).
     pub second_camera: bool,
+    pub mcp: bool,
     /// The window of the studio lights (toolbar `studio_lights`), in the world
     /// or in the Avatar Studio, whichever is on screen; the photo mode has a
     /// page for them.
@@ -424,6 +425,7 @@ impl Panels {
             quick_prefs: false,
             director: false,
             second_camera: false,
+            mcp: false,
             studio_lights: false,
             voice_controls: false,
             pose_stand: false,

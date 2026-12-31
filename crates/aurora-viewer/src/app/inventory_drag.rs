@@ -175,6 +175,14 @@ pub(super) fn wearer(world: &World, idx: usize) -> Option<usize> {
     None
 }
 
+pub(super) fn mcp_rez(world: &World, item: Uuid, eye: Vec3, target: Vec3, under_land: bool) -> Result<BuildCmd, &'static str> {
+    let drop = prepare(world, item, eye, (target, None), false, true, under_land)?;
+    if drop.consume.is_some() {
+        return Err("copyable_item_required");
+    }
+    Ok(drop.command)
+}
+
 fn prepare(
     world: &World,
     id: Uuid,
@@ -1005,6 +1013,18 @@ mod tests {
             panic!("expected RezObject")
         };
         *rez
+    }
+
+    #[test]
+    fn mcp_rez_requires_a_copy_and_keeps_the_users_build_tool_out_of_the_drop() {
+        let w = world();
+        let point = Vec3::new(140.0, 130.0, 32.0);
+        let eye = point + Vec3::new(3.0, 0.0, 4.0);
+        let BuildCmd::RezInventory(copy) = mcp_rez(&w, item(8100), eye, point, true).unwrap() else {
+            panic!("expected RezObject");
+        };
+        assert!(!copy.remove && copy.selected);
+        assert!(mcp_rez(&w, item(8109), eye, point, true).is_err());
     }
 
     #[test]

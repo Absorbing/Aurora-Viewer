@@ -1,0 +1,281 @@
+//! Insert a stopped item first. Save directly to the object's script
+//! capability so diagnostics and running status refer to the task item.
+use super::{App, Step, Work, objects};
+use crate::build::{BuildTool, contents};
+use aurora_net::NetCommand;
+use aurora_net::build::BuildCmd;
+use aurora_net::scripts::{CompileTarget, MAX_SOURCE, ScriptOptions, ScriptSaved, ScriptTarget};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+pub(super) struct Script {
+    object: Uuid,
+    name: String,
+    source: String,
+    item: Option<Uuid>,
+    stage: Stage,
+    list_offset: Option<usize>,
+}
+
+enum Stage {
+    Start,
+    Properties(Instant),
+    Listing(u64, bool, Instant),
+    Inserted(Instant),
+    Saving(Uuid),
+    Saved(Result<ScriptSaved, String>),
+    Running(Instant, Instant),
+}
+
+fn diagnostics(item: Uuid, saved: &ScriptSaved) -> Option<Value> {
+    if saved.checked && saved.compiled && saved.errors.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "ok":false, "item":item, "compiled":false, "checked":saved.checked, "errors":saved.errors,
+        "error":if saved.checked { "compile_failed" } else { "compile_unconfirmed" }
+    }))
+}
+
+impl Script {
+    pub(super) fn new(object: Uuid, name: String, source: String, item: Option<Uuid>) -> Self {
+        Self {
+            object,
+            name,
+            source,
+            item,
+            stage: Stage::Start,
+            list_offset: None,
+        }
+    }
+
+    pub(super) fn list(object: Uuid, offset: usize) -> Self {
+        Self {
+            list_offset: Some(offset),
+            ..Self::new(object, String::new(), String::new(), None)
+        }
+    }
+
+    pub(super) fn poll(&mut self, app: &mut App) -> Result<Step, String> {
+        let object = self.object;
+        let idx = objects::editable(app, object)?;
+        if !app.world.rlva_can_save_script(object) || !app.build.contents_items_editable(&app.world, idx) {
+            return Err("script_edit_denied".into());
+        }
+        let o = app.world.objects.get(idx).ok_or("unknown_object")?;
+        let (handle, local_id) = (o.key.region, o.key.local_id);
+        let listing = app.build.contents.objects.get(&object);
+        let generation = listing.map_or(0, |v| v.generation);
+        let list = || {
+            Step::send(NetCommand::Build(BuildCmd::RequestTaskInventory {
+                handle,
+                local_id,
+                object_id: object,
+            }))
+        };
+        let now = Instant::now();
+        match &self.stage {
+            Stage::Start if self.list_offset.is_some() => {
+                self.stage = Stage::Listing(generation, false, now);
+                Ok(list())
+            }
+            Stage::Properties(at) => {
+                if app.build.props.get(&object).is_some_and(|p| p.full) {
+                    self.stage = Stage::Listing(generation, false, now);
+                    return Ok(list());
+                }
+                if at.elapsed() > Duration::from_secs(8) {
+                    return Err("object_properties_unavailable".into());
+                }
+                Ok(Step::Wait)
+            }
+            Stage::Start => {
+                if self.name.trim().is_empty()
+                    || self.name.len() > 63
+                    || self.name.trim() != self.name
+                    || !crate::text_validation::Policy::PrintableNoPipe.accepts(&self.name)
+                    || self.source.trim().is_empty()
+                    || self.source.len() > MAX_SOURCE
+                    || self.source.contains('\0')
+                {
+                    return Err("invalid_script_name_or_source".into());
+                }
+                if self.item.is_none() && !app.build.props.get(&object).is_some_and(|p| p.full) {
+                    self.stage = Stage::Properties(now);
+                    for cmd in app.build.prim_properties_query(&app.world, o.key) {
+                        app.send(cmd);
+                    }
+                    return Ok(Step::Wait);
+                }
+                self.stage = Stage::Listing(generation, false, now);
+                Ok(list())
+            }
+            Stage::Inserted(at) => {
+                if at.elapsed() < Duration::from_millis(600) {
+                    return Ok(Step::Wait);
+                }
+                self.stage = Stage::Listing(generation, true, now);
+                Ok(list())
+            }
+            Stage::Listing(previous, inserted, sent) => {
+                let Some(inv) = listing.filter(|inv| !inv.loading && inv.generation != *previous) else {
+                    return if sent.elapsed() > Duration::from_secs(10) {
+                        Err("contents_unavailable".into())
+                    } else {
+                        Ok(Step::Wait)
+                    };
+                };
+                if let Some(offset) = self.list_offset {
+                    if app.world.rlva.has("showinv") {
+                        return Err("inventory_query_refused".into());
+                    }
+                    let items: Vec<_> = inv
+                        .items
+                        .iter()
+                        .skip(offset)
+                        .take(50)
+                        .map(|it| json!({"item":it.item_id,"name":it.name,"type":it.asset_type}))
+                        .collect();
+                    return Ok(Step::Finish(
+                        json!({"ok":true,"object":object,"items":items,"total":inv.items.len()}),
+                    ));
+                }
+                let mut matches = inv.items.iter().filter(|it| it.name == self.name);
+                let found = matches.next();
+                if matches.next().is_some() {
+                    return Err("ambiguous_item_name".into());
+                }
+                if self.item.is_none() && !inserted {
+                    if found.is_some() {
+                        return Err("name_in_use_supply_task_item_id".into());
+                    }
+                    if !app.build.contents_editable(&app.world, idx) {
+                        return Err("cannot_add_contents".into());
+                    }
+                    let item = BuildTool::new_task_item(
+                        &app.world,
+                        object,
+                        contents::AT_LSL_TEXT,
+                        contents::IT_LSL,
+                        self.name.clone(),
+                        String::new(),
+                    );
+                    self.stage = Stage::Inserted(now);
+                    return Ok(Step::send(NetCommand::Build(BuildCmd::RezScript {
+                        handle,
+                        local_id,
+                        enabled: false,
+                        group_id: app.world.groups.active,
+                        item: Box::new(item),
+                    })));
+                }
+                let Some(it) = found else {
+                    if *inserted {
+                        self.stage = Stage::Inserted(now);
+                        return Ok(Step::Wait);
+                    }
+                    return Err("task_item_not_found".into());
+                };
+                if it.asset_type != contents::AT_LSL_TEXT
+                    || it.item_id.is_nil()
+                    || self.item.is_some_and(|id| id != it.item_id)
+                    || (*inserted && it.creator_id != app.world.agent_id)
+                {
+                    return Err("script_identity_mismatch".into());
+                }
+                let target = ScriptTarget { object, item: it.item_id };
+                if !app.mcp_can_save_script(target) {
+                    return Err("script_not_editable_lsl".into());
+                }
+                let request = Uuid::new_v4();
+                self.item = Some(target.item);
+                self.stage = Stage::Saving(request);
+                Ok(Step::send(NetCommand::SaveScript {
+                    request,
+                    target,
+                    handle,
+                    source: std::mem::take(&mut self.source),
+                    options: ScriptOptions {
+                        compile: CompileTarget::Mono,
+                        running: true,
+                        experience: Uuid::nil(),
+                    },
+                }))
+            }
+            Stage::Saving(_) => Ok(Step::Wait),
+            Stage::Saved(result) => {
+                let item = self.item.ok_or("missing_task_item")?;
+                let Ok(saved) = result else {
+                    return Ok(Step::Finish(json!({"ok":false,"item":item,"error":"save_failed_check_contents"})));
+                };
+                if let Some(report) = diagnostics(item, saved) {
+                    return Ok(Step::Finish(report));
+                }
+                app.build.contents.running.remove(&(object, item));
+                self.stage = Stage::Running(now, now);
+                Ok(Step::send(NetCommand::Build(BuildCmd::GetScriptRunning {
+                    handle,
+                    object_id: object,
+                    item_id: item,
+                })))
+            }
+            Stage::Running(start, last) => {
+                let item = self.item.ok_or("missing_task_item")?;
+                let running = app.build.contents.running.get(&(object, item)).map(|(running, _)| *running);
+                if running == Some(true) || start.elapsed() > Duration::from_secs(8) {
+                    return Ok(Step::Finish(json!({"ok":running==Some(true),"object":object,"item":item,
+                        "compiled":true,"running":running,"errors":[],"error":(running!=Some(true)).then_some("running_unconfirmed")})));
+                }
+                if last.elapsed() < Duration::from_secs(1) {
+                    return Ok(Step::Wait);
+                }
+                self.stage = Stage::Running(*start, now);
+                Ok(Step::send(NetCommand::Build(BuildCmd::GetScriptRunning {
+                    handle,
+                    object_id: object,
+                    item_id: item,
+                })))
+            }
+        }
+    }
+}
+
+impl App {
+    pub(in crate::app) fn mcp_script_reply(&mut self, request: Uuid, target: ScriptTarget, result: &Result<ScriptSaved, String>) -> bool {
+        if let Some(Work::Script(script)) = self.mcp.job.as_mut().map(|job| &mut job.work)
+            && matches!(script.stage, Stage::Saving(id) if id == request)
+            && script.object == target.object
+            && script.item == Some(target.item)
+        {
+            script.stage = Stage::Saved(result.clone());
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saving_an_asset_does_not_imply_successful_compilation() {
+        let item = Uuid::new_v4();
+        let mut saved = ScriptSaved {
+            asset: Uuid::new_v4(),
+            compiled: false,
+            checked: true,
+            errors: vec!["(4, 2) syntax error".into()],
+        };
+        let report = diagnostics(item, &saved).unwrap();
+        assert_eq!(report["item"], json!(item));
+        assert_eq!(report["errors"][0], "(4, 2) syntax error");
+        saved.compiled = true;
+        saved.errors.clear();
+        saved.checked = false;
+        assert!(diagnostics(item, &saved).is_some());
+        saved.checked = true;
+        assert!(diagnostics(item, &saved).is_none());
+    }
+}

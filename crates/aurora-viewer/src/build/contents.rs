@@ -305,7 +305,7 @@ impl BuildTool {
     /// LLPanelContents::createTaskInventoryItemHelper fills it: full rights
     /// for us, the creation defaults of its category added on its way out
     /// (`creation_permissions::Defaults::prepare`).
-    fn new_task_item(world: &World, parent: Uuid, asset_type: i8, inv_type: i8, name: String, description: String) -> TaskItem {
+    pub(crate) fn new_task_item(world: &World, parent: Uuid, asset_type: i8, inv_type: i8, name: String, description: String) -> TaskItem {
         let now = now_unix();
         TaskItem {
             item_id: Uuid::nil(),
