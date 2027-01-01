@@ -986,6 +986,8 @@ pub struct Imports {
     /// frame, and the app still owes it its closing work.
     pub shown_last_frame: bool,
     pub pending_files: Option<Uuid>,
+    pub(crate) dropped_files: Vec<PathBuf>,
+    pending_drop: bool,
     pending_picker: Option<file_picker::Pending>,
     pending_file_choice: Option<Choice>,
     /// The pending files come from the texture picker's Local tab.
@@ -1122,6 +1124,8 @@ impl Default for Imports {
             shown_last_frame: false,
             scripts: Default::default(),
             pending_files: None,
+            dropped_files: Vec::new(),
+            pending_drop: false,
             pending_picker: None,
             pending_file_choice: None,
             picker_files: false,
@@ -2002,6 +2006,7 @@ impl Imports {
                     self.pending_files = None;
                     self.pending_picker = None;
                     let loaded_choice = self.pending_file_choice.take();
+                    let dropped = std::mem::take(&mut self.pending_drop) && !entries.is_empty() && self.open_folder_import(ctx);
                     if loaded_choice == Some(Choice::Bulk) {
                         entries.retain(|entry| {
                             if crate::app::script_import::is_lsl(&entry.path) {
@@ -2028,7 +2033,10 @@ impl Imports {
                             };
                         }
                     }
-                    if let Some(entry) = entries.iter().find(|e| e.from_live && self.choice.accepts(e)) {
+                    if let Some(entry) = entries.iter().find(|e| (dropped || e.from_live) && self.choice.accepts(e)) {
+                        if dropped {
+                            self.scripts.focused = false;
+                        }
                         self.active = Some(entry.id);
                     }
                     if self.active.is_none() {

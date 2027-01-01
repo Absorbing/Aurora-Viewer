@@ -37,8 +37,30 @@ enum Selection {
     Files(Option<Choice>),
     Folder,
     Paths(Vec<PathBuf>),
+    Dropped(Vec<PathBuf>),
 }
 
+impl Choice {
+    /// Native pickers, folder discovery and desktop drops share one format list.
+    fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Choice::Texture => &["tga", "bmp", "jpg", "jpeg", "png", "j2c", "j2k", "jp2"],
+            Choice::Sound => &["wav", "mp3"],
+            Choice::Animation => &["bvh", "anim"],
+            Choice::Material => &["gltf", "glb"],
+            Choice::Mesh => &["dae", "gltf", "glb"],
+            Choice::Bulk => &[
+                "tga", "bmp", "jpg", "jpeg", "png", "j2c", "j2k", "jp2", "wav", "mp3", "bvh", "anim", "dae", "gltf", "glb", "lsl",
+            ],
+            Choice::Local => &["tga", "bmp", "jpg", "jpeg", "png", "j2c", "j2k", "jp2", "dae", "gltf", "glb"],
+        }
+    }
+
+    pub(super) fn supports(self, path: &Path) -> bool {
+        path.extension()
+            .is_some_and(|ext| self.extensions().iter().any(|suffix| ext.eq_ignore_ascii_case(suffix)))
+    }
+}
 thread_local! {
     /// The files read on this thread while `recording` runs, each stamped
     /// just before its read.
@@ -448,29 +470,16 @@ fn load_read(
     prefs: &Preferences,
     local: bool,
 ) -> Result<Vec<Entry>, AssetError> {
+    // Bulk script rows are handed to the script importer by Worker::Loaded.
+    // Only that reader needs to open the script and validate its source.
+    if !choice.supports(path) || crate::app::script_import::is_lsl(path) {
+        return Err(AssetError::Unsupported("file type for this import window".into()));
+    }
     let data = read(path)?;
     let extension = path
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
-    let matches_choice = match choice {
-        Choice::Texture => matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "tga" | "j2c" | "j2k" | "jp2"),
-        Choice::Sound => matches!(extension.as_str(), "wav" | "mp3"),
-        Choice::Animation => matches!(extension.as_str(), "bvh" | "anim"),
-        Choice::Material => matches!(extension.as_str(), "gltf" | "glb"),
-        Choice::Mesh => matches!(extension.as_str(), "dae" | "gltf" | "glb"),
-        Choice::Bulk => matches!(
-            extension.as_str(),
-            "png" | "jpg" | "jpeg" | "bmp" | "tga" | "j2c" | "j2k" | "jp2" | "wav" | "mp3" | "bvh" | "anim" | "dae" | "gltf" | "glb"
-        ),
-        Choice::Local => matches!(
-            extension.as_str(),
-            "png" | "jpg" | "jpeg" | "bmp" | "tga" | "j2c" | "j2k" | "jp2" | "dae" | "gltf" | "glb"
-        ),
-    };
-    if !matches_choice {
-        return Err(AssetError::Unsupported("file type for this import window".into()));
-    }
     // Local and batch glTF files are classified by content. The dedicated
     // material tab can still extract materials from a document with meshes.
     let mut document = if matches!(choice, Choice::Local | Choice::Bulk) && matches!(extension.as_str(), "gltf" | "glb") {
@@ -1225,6 +1234,31 @@ impl Imports {
             self.load_files(jobs, ctx, options, choice, false, Selection::Paths(vec![path]));
         }
     }
+    pub(crate) fn cancel_drops(&mut self) {
+        self.dropped_files.clear();
+        if std::mem::take(&mut self.pending_drop) {
+            // Ignore a worker result arriving after logout.
+            self.pending_files = None;
+            self.pending_file_choice = None;
+        }
+    }
+
+    pub(crate) fn load_drops(&mut self, jobs: &crate::scene::jobs::Jobs, ctx: &egui::Context, options: import_texture::Options) {
+        // Never append to a confirmed upload or inherit a quick upload's options.
+        if self.dropped_files.is_empty()
+            || self.busy()
+            || self.pending_files.is_some()
+            || self.confirm
+            || self.quick.is_some()
+            || self.scripts.loading()
+        {
+            return;
+        }
+        let paths = std::mem::take(&mut self.dropped_files);
+        self.pending_drop = true;
+        self.load_files(jobs, ctx, options, Choice::Bulk, false, Selection::Dropped(paths));
+    }
+
     /// Loads `paths`, or the files chosen in a dialog filtered on `choice`.
     fn load_files(
         &mut self,
@@ -1242,7 +1276,7 @@ impl Imports {
         self.pending_files = Some(request);
         self.picker_files = false;
         self.pending_file_choice = Some(if local { Choice::Local } else { choice });
-        let native = !matches!(selection, Selection::Paths(_));
+        let native = matches!(selection, Selection::Files(_) | Selection::Folder);
         let cancellation = file_picker::Cancellation::default();
         if native {
             self.pending_picker = Some(file_picker::Pending {
@@ -1257,7 +1291,7 @@ impl Imports {
         let prefs = self.load_preferences.clone();
         // The script-only filter is a display state. A mixed picker must
         // still load materials, meshes and maps and show the new rows.
-        if !local && self.type_filters == [false; 5] {
+        if !self.pending_drop && !local && self.type_filters == [false; 5] {
             self.type_filters = [true; 5];
         }
         let filters = self.type_filters;
@@ -1268,21 +1302,13 @@ impl Imports {
             let paths = match selection {
                 Selection::Paths(paths) => paths,
                 Selection::Folder => cancellation.select(file_picker::Kind::Folder, aurora_i18n::tr!("import-choose-folder"), "", &[]),
-                Selection::Files(_) => {
-                    let filter: &[&str] = match choice {
-                        Choice::Texture => &["tga", "bmp", "jpg", "jpeg", "png", "j2c", "j2k", "jp2"],
-                        Choice::Sound => &["wav", "mp3"],
-                        Choice::Animation => &["bvh", "anim"],
-                        Choice::Material => &["gltf", "glb"],
-                        Choice::Mesh => &["dae", "gltf", "glb"],
-                        Choice::Bulk => &[
-                            "tga", "bmp", "jpg", "jpeg", "png", "j2c", "j2k", "jp2", "wav", "mp3", "bvh", "anim", "dae", "gltf", "glb",
-                            "lsl",
-                        ],
-                        Choice::Local => &["tga", "bmp", "jpg", "jpeg", "png", "j2c", "j2k", "jp2", "dae", "gltf", "glb"],
-                    };
-                    cancellation.select(file_picker::Kind::Files, aurora_i18n::tr!("import-title"), choice.label(), filter)
-                }
+                Selection::Dropped(paths) => return load_dropped(paths, &prefs, options, sound_limit, budget),
+                Selection::Files(_) => cancellation.select(
+                    file_picker::Kind::Files,
+                    aurora_i18n::tr!("import-title"),
+                    choice.label(),
+                    choice.extensions(),
+                ),
             };
             if paths.len() == 1 && paths[0].is_dir() {
                 return load_folder_within(&paths[0], &prefs, options, sound_limit, budget);
@@ -1295,6 +1321,35 @@ impl Imports {
             jobs.execute(move || file_picker::complete(request, tx, wake, work));
         }
     }
+}
+
+/// Keep loose files together for material detection and give each directory
+/// its usual recursive discovery, LOD matching and relative destinations.
+/// All roots share the decoded image budget of the existing queue.
+fn load_dropped(
+    paths: Vec<PathBuf>,
+    prefs: &Preferences,
+    options: import_texture::Options,
+    sound_limit: u32,
+    mut budget: Budget,
+) -> Vec<Entry> {
+    let (roots, mut files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|path| path.is_dir());
+    files.retain(|path| Choice::Bulk.supports(path));
+    let mut entries = Vec::new();
+    for root in roots {
+        entries.extend(folder::load_with_budget(&root, prefs, options, sound_limit, &mut budget));
+    }
+    entries.extend(load_paths_within(
+        files,
+        Choice::Bulk,
+        options,
+        sound_limit,
+        prefs,
+        false,
+        [true; 5],
+        budget,
+    ));
+    entries
 }
 
 /// do_bulk_upload / LLMaterialEditor::loadMaterial: accept all materials in
@@ -1370,6 +1425,103 @@ fn log_loaded(entries: &[Entry]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_drop_accepts_every_upload_format_case_insensitively() {
+        for ext in "tga bmp jpg jpeg png j2c j2k jp2 wav mp3 bvh anim dae gltf glb lsl".split_whitespace() {
+            assert!(Choice::Bulk.supports(Path::new(&format!("Asset.{}", ext.to_uppercase()))), "{ext}");
+        }
+        for name in ["archive.zip", "script.lsl.txt", "readme", "map.png.exe"] {
+            assert!(!Choice::Bulk.supports(Path::new(name)));
+        }
+        assert!(!Choice::Local.supports(Path::new("Drive.lsl")));
+        assert!(!Choice::Texture.supports(Path::new("sound.wav")));
+    }
+
+    #[test]
+    fn desktop_drop_combines_loose_maps_and_keeps_folders_and_files() {
+        let files = Files::new();
+        let prefs = Preferences::default();
+        let texture = files.0.join("texture-demo.png");
+        let mut paths = vec![files.0.join("unrelated.txt")];
+        for name in ["Cab_BaseColor.png", "Cab_Normal.png"] {
+            let path = files.0.join(name);
+            std::fs::copy(&texture, &path).unwrap();
+            paths.push(path);
+        }
+        for (dir, name) in [("One", "sound-demo.wav"), ("Two", "animation-demo.anim")] {
+            let root = files.0.join(dir);
+            std::fs::create_dir(&root).unwrap();
+            std::fs::copy(files.0.join(name), root.join(name)).unwrap();
+            paths.push(root);
+        }
+        paths.push(files.0.join("mesh-demo.dae"));
+        let entries = load_dropped(paths, &prefs, prefs.texture(), 30, Budget::default());
+        let types: Vec<_> = entries.iter().map(Imports::type_choice).collect();
+        assert_eq!(types, [Choice::Sound, Choice::Animation, Choice::Material, Choice::Mesh]);
+        assert!(entries[..2].iter().all(|entry| entry.scanned.is_some()));
+        assert!(entries.iter().all(|entry| !entry.local));
+    }
+
+    #[test]
+    fn desktop_drop_waits_and_stages_mixed_files_for_review_once() {
+        let files = Files::new();
+        let ctx = egui::Context::default();
+        let (jobs, _results) = crate::scene::jobs::Jobs::new();
+        let world = crate::world::World::new(Arc::new(crate::scene::avatar::AvatarLibrary::load()));
+        let path = files.0.join("Drive.LsL");
+        std::fs::write(&path, "default { state_entry() {} }").unwrap();
+        let existing = files.load("texture-demo.png", Choice::Texture).remove(0);
+        let id = existing.id;
+        let mut imports = Imports {
+            choice: Choice::Local,
+            type_filters: [false, true, false, false, false],
+            entries: vec![existing],
+            dropped_files: vec![files.0.join("material-demo.gltf"), path, files.0.join("texture-demo.png")],
+            confirm: true,
+            ..Default::default()
+        };
+        imports.load_drops(&jobs, &ctx, Default::default());
+        assert_eq!(imports.dropped_files.len(), 3);
+        imports.confirm = false;
+        imports.pending_files = Some(Uuid::new_v4());
+        imports.load_drops(&jobs, &ctx, Default::default());
+        assert_eq!(imports.dropped_files.len(), 3);
+        imports.pending_files = None;
+        imports.load_drops(&jobs, &ctx, Default::default());
+        assert!(imports.dropped_files.is_empty() && imports.pending_files.is_some() && imports.pending_picker.is_none());
+        let start = std::time::Instant::now();
+        while imports.pending_files.is_some() {
+            assert!(start.elapsed().as_secs() < 15);
+            assert!(imports.poll(&ctx, &jobs, &world, &Default::default()).is_empty());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(imports.open && imports.scripts.loading());
+        assert_eq!(imports.choice, Choice::Bulk);
+        assert_eq!(imports.type_filters, [true; 5]);
+        assert_eq!(imports.entries.len(), 3);
+        assert_eq!(imports.entries[0].id, id);
+        assert_eq!(imports.active, Some(imports.entries[1].id));
+        assert_eq!(Imports::type_choice(&imports.entries[1]), Choice::Material);
+        assert_eq!(Imports::type_choice(&imports.entries[2]), Choice::Texture);
+        assert!(!imports.busy() && !imports.confirm && imports.quick.is_none());
+    }
+
+    #[test]
+    fn desktop_drop_cancel_does_not_cancel_a_picker() {
+        let request = Uuid::new_v4();
+        let mut imports = Imports {
+            pending_files: Some(request),
+            dropped_files: vec!["queued.png".into()],
+            ..Default::default()
+        };
+        imports.cancel_drops();
+        assert!(imports.dropped_files.is_empty());
+        assert_eq!(imports.pending_files, Some(request));
+        imports.pending_drop = true;
+        imports.cancel_drops();
+        assert!(imports.pending_files.is_none());
+    }
 
     #[test]
     fn import_uncompressed_image_over_256_mib_loads_and_resizes_before_upload() {

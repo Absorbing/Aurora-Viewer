@@ -13,6 +13,16 @@ pub(in crate::imports) fn load_within(
     sound_limit: u32,
     mut budget: Budget,
 ) -> Vec<Entry> {
+    load_with_budget(root, prefs, options, sound_limit, &mut budget)
+}
+
+pub(super) fn load_with_budget(
+    root: &Path,
+    prefs: &Preferences,
+    options: import_texture::Options,
+    sound_limit: u32,
+    budget: &mut Budget,
+) -> Vec<Entry> {
     let discovered = match folders::discover(root) {
         Ok(files) if !files.is_empty() => files,
         Ok(_) => {
@@ -26,7 +36,7 @@ pub(in crate::imports) fn load_within(
     };
     let paths: Vec<_> = discovered.iter().map(|(path, _)| path.clone()).collect();
     let scanned: Arc<Path> = root.into();
-    let (materials, mut consumed) = super::loose_material::extract_within(&paths, Some(&scanned), options, &mut budget);
+    let (materials, mut consumed) = super::loose_material::extract_within(&paths, Some(&scanned), options, budget);
     let mut consumed: HashSet<_> = consumed.drain().map(|path| lods::identity(&path)).collect();
     let mut loaded_rows = Vec::new();
     // each material in the place of its first map

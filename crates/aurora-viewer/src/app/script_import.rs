@@ -198,16 +198,6 @@ impl App {
         }
     }
 
-    pub(super) fn drop_lsl(&mut self, path: PathBuf) {
-        if self.lsl_defaults().is_none() {
-            self.world.system_notice(tr!("lsl-import-unavailable"), Topic::Warning);
-        } else if self.imports.scripts.drops.len() + self.imports.scripts.drafts.len() >= LIMIT {
-            self.world.system_notice(tr!("lsl-import-limit"), Topic::Warning);
-        } else {
-            self.imports.scripts.drops.push_back(worker(&self.egui_ctx, Some(vec![path])));
-        }
-    }
-
     pub(super) fn script_import_tick(&mut self) {
         let state = &self.imports.scripts;
         if state.pending.is_none() && state.drops.is_empty() && state.picker.is_none() && state.queue.is_empty() {
@@ -461,7 +451,7 @@ impl App {
         if std::env::var_os("AURORA_DEMO_LSL_REVIEW").is_some() {
             self.imports.scripts.picker = Some(worker(&self.egui_ctx, Some(vec![path])));
         } else {
-            self.drop_lsl(path);
+            self.drop_import(path);
         }
     }
 }

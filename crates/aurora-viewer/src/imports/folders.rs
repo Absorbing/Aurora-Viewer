@@ -370,15 +370,7 @@ pub(super) fn discover(root: &Path) -> Result<Vec<(PathBuf, Vec<String>)>, Strin
                 let mut path = relative.clone();
                 path.push(child.file_name().to_string_lossy().into_owned());
                 pending.push((child.path(), path));
-            } else if meta.is_file()
-                && child.path().extension().is_some_and(|e| {
-                    [
-                        "tga", "bmp", "jpg", "jpeg", "png", "j2c", "j2k", "jp2", "wav", "mp3", "bvh", "anim", "dae", "gltf", "glb", "lsl",
-                    ]
-                    .iter()
-                    .any(|ext| e.eq_ignore_ascii_case(ext))
-                })
-            {
+            } else if meta.is_file() && Choice::Bulk.supports(&child.path()) {
                 files.push((child.path(), relative.clone()));
             }
         }

@@ -26,6 +26,16 @@ use aurora_net::inventory::upload::{Prices, Receipt};
 const SOUND_PREVIEW: u64 = u64::MAX - 10;
 
 impl App {
+    pub(super) fn drop_import(&mut self, path: std::path::PathBuf) {
+        if !matches!(self.screen, Screen::World) || self.world.agent_id.is_nil() || self.world.rlva.has("showinv") {
+            return;
+        }
+        // Winit sends one event per path. Keep related material maps in
+        // the same selection, and leave all disk access to the worker.
+        self.imports.dropped_files.push(path);
+        self.egui_ctx.request_repaint();
+    }
+
     /// A file uploaded, as the upload callback of LLViewerAssetUpload says it
     /// (indra/newview/llviewerassetupload.cpp): the UploadPayment toast for
     /// what it cost, under "Show upload payments" (FSShowUploadPaymentToast,
@@ -157,6 +167,11 @@ impl App {
         let discarded: Vec<_> = std::mem::take(&mut self.imports.discarded_quotes);
         for token in discarded {
             self.send(NetCommand::DiscardMeshQuote(token));
+        }
+        if self.world.rlva.has("showinv") {
+            self.imports.cancel_drops();
+        } else if !self.world.teleporting {
+            self.imports.load_drops(&self.scene.jobs, ctx, self.settings.imports.texture());
         }
         let commands = self.imports.poll(ctx, &self.scene.jobs, &self.world, &self.settings.inventory);
         let prices = self.import_prices();

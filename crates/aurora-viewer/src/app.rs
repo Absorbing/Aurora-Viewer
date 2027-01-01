@@ -4725,6 +4725,7 @@ impl App {
         self.mcp_finish_run(Some("logout".into()));
         self.mcp = Default::default();
         self.particle_inject = Default::default();
+        self.imports.cancel_drops();
         self.imports.scripts = Default::default();
         self.portal_drop = None;
         self.portal_journey = None;
@@ -30148,6 +30149,19 @@ impl ApplicationHandler for App {
         if self.carry_window_event(id, &event) {
             return;
         }
+        // Detached windows normally consume their own events. Only the
+        // viewer, Import and its launcher are file drop targets.
+        if let WindowEvent::DroppedFile(path) = &event
+            && (self.gfx.as_ref().is_some_and(|g| g.window.id() == id)
+                || self.outside.viewport_of(id).is_some_and(|viewport| {
+                    [crate::imports::ui::WINDOW, crate::imports::LAUNCHER_WINDOW]
+                        .iter()
+                        .any(|name| viewport == crate::outside::viewport(egui::Id::unique(*name)))
+                }))
+        {
+            self.drop_import(path.clone());
+            return;
+        }
         // a window of the interface outside the viewer's reads its own
         // events; a key it does not read, the modifiers and its focus that
         // goes come on here, without the viewer's interface (app/outside.rs)
@@ -30156,13 +30170,6 @@ impl ApplicationHandler for App {
             outside::Went::Outside => return,
             outside::Went::On => true,
         };
-        if !from_outside
-            && let WindowEvent::DroppedFile(path) = &event
-            && script_import::is_lsl(path)
-        {
-            self.drop_lsl(path.clone());
-            return;
-        }
         // before the windows and the world: both see the same button
         let event = self.read_command_click(event);
         self.typing_pointer.window_event(&event);
