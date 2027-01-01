@@ -2877,6 +2877,9 @@ The archive stores bounded event history, totals and client notes alongside
 the package reports. Existing reports load without an interactive section.
 `app/mcp/install.rs` turns a package manifest into a queue of individual
 operations. It checks the source item of a new root before making edits.
+The optional vertical rez ray starts two metres above the target. The
+position tolerance in millimetres applies to each package and the final
+readback. Reports keep the measured errors and selected options.
 `operations.rs` checks task inventory before and after renames and script removal,
 matches folder edits by request ID and matches fresh GetObjectCost replies
 by capability tag. The final pass measures all distinct world roots together.
@@ -3823,6 +3826,10 @@ when its editor saves or closes, and stays when the connection is lost.
 `ui/scripts/recovery.rs` lists those copies at the next login, and
 `app/script_recovery.rs` recreates the chosen ones in Lost and Found
 (`NetCommand::CreateScriptItem`: CreateInventoryItem, then UpdateScriptAgent).
+`app/script_import.rs` uses the same callback for new inventory scripts
+from a desktop drop or Build > Import. Its separate request carries the
+creation permissions and compiler. `ScriptImported` reports the saved item
+and any compiler diagnostics without changing the crash recovery queue.
 `reference.rs` exposes the signatures and descriptions of the viewers'
 former in-tree `keywords_lsl_default.xml`, embedded in
 `assets/lsl/reference.json`.

@@ -158,6 +158,7 @@ impl App {
                         name: creation_name(&name),
                         description: description.clone(),
                         source: row.source,
+                        import: None,
                     });
                 }
             }
@@ -231,7 +232,15 @@ impl App {
     }
 
     /// The demo's simulator for a recovered script: the item, at once.
-    pub(super) fn demo_create_script(&mut self, request: Uuid, parent: Uuid, name: &str, description: &str, source: &str) {
+    pub(super) fn demo_create_script(
+        &mut self,
+        request: Uuid,
+        parent: Uuid,
+        name: &str,
+        description: &str,
+        source: &str,
+        import: Option<aurora_net::scripts::InventoryImport>,
+    ) {
         let item = aurora_net::inventory::InvItem {
             id: Uuid::new_v4(),
             parent,
@@ -244,7 +253,9 @@ impl App {
             creator: self.world.agent_id,
             base_mask: 0x7fff_ffff,
             owner_mask: 0x7fff_ffff,
-            next_owner_mask: 0x0008_2000,
+            next_owner_mask: import.map_or(0x0008_2000, |i| i.permissions.next_owner),
+            group_mask: import.map_or(0, |i| i.permissions.group),
+            everyone_mask: import.map_or(0, |i| i.permissions.everyone),
             // dated like the server's, for the Recent tab (#5891)
             created_at: crate::ui::inventory::view::now(),
             ..Default::default()
@@ -256,6 +267,20 @@ impl App {
             },
             source.to_owned(),
         );
+        if import.is_some() {
+            let saved = aurora_net::scripts::ScriptSaved {
+                asset: item.asset_id,
+                checked: false,
+                compiled: true,
+                errors: Vec::new(),
+            };
+            self.on_app_event(NetEvent::ScriptImported {
+                request,
+                item: Box::new(item),
+                saved,
+            });
+            return;
+        }
         self.world.inventory.add_items(vec![item.clone()]);
         self.on_app_event(NetEvent::InventoryContentSaved {
             request,

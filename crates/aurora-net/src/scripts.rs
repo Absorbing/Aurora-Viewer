@@ -28,6 +28,13 @@ pub struct ScriptOptions {
     pub experience: Uuid,
 }
 
+/// Inventory imports are never run or granted an experience.
+#[derive(Debug, Clone, Copy)]
+pub struct InventoryImport {
+    pub compile: CompileTarget,
+    pub permissions: crate::inventory::upload::Permissions,
+}
+
 /// The VM a script is compiled for: the upload body's `target`
 /// (LLScriptAssetUpload::getCompileTarget). `LslLuau` is LSL source run on
 /// the Luau VM; `Luau` is SLua source.

@@ -2066,6 +2066,9 @@ fn add_buttons(ui: &mut egui::Ui, p: &Palette, imports: &Imports, can_choose: bo
                 actions.push(Action::Choose(choice));
             }
         }
+        if crate::ui::menu::item(ui, p, "code", aurora_i18n::tr!("import-menu-scripts")) {
+            actions.push(Action::Scripts);
+        }
     });
     let rect = egui::Rect::from_min_size(egui::pos2(main.right() + gap, row.top()), Vec2::new(folder_width, height));
     let response = ui

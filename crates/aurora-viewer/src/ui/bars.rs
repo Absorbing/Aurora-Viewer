@@ -117,6 +117,7 @@ pub enum BarAction {
     /// Same import chooser toggle as the configurable Import shortcut.
     Import,
     ImportType(crate::imports::Choice),
+    ImportScripts,
     /// The toolbar's "Import bar": the quick import bar, shown or hidden,
     /// whatever the Import menu entry opens.
     ImportBar,
@@ -2297,6 +2298,14 @@ fn import_menu(ui: &mut egui::Ui, p: &Palette, action: &mut BarAction) {
             *action = BarAction::ImportType(choice);
         }
     }
+    if menu::command(ui, p, "import-menu-scripts").toolbar_command_keys_if(
+        "import_script",
+        aurora_i18n::tr!("import-menu-scripts"),
+        true,
+        "",
+    ) {
+        *action = BarAction::ImportScripts;
+    }
     menu::separator(ui, p);
     if menu::command(ui, p, "toolbar-import-advanced").toolbar_command_keys_if(
         "import_advanced",
@@ -3384,6 +3393,7 @@ pub fn run_command(ctx: &egui::Context, cmd: &str, panels: &mut Panels) -> BarAc
         "build_grab" => return BarAction::BuildButton(5),
         "edit_particles" => return BarAction::EditParticles,
         "import" => return BarAction::Import,
+        "import_script" => return BarAction::ImportScripts,
         "import_advanced" => return BarAction::ImportAdvanced,
         "import_settings" => return BarAction::ImportSettings,
         "blender_live" => return BarAction::BlenderLive,

@@ -73,12 +73,13 @@ pub const FLOATING_ICON: &str = "app-window-filled";
 pub(super) const FLOATING_PREVIEW: &str = "drawer:drop-preview-floating";
 /// The quick import bar's buttons, in its order, its gap included (human
 /// request, 2026-11-25).
-const IMPORT_COMMANDS: [&str; 9] = [
+const IMPORT_COMMANDS: [&str; 10] = [
     "import_texture",
     "import_animation",
     "import_sound",
     "import_material",
     "import_mesh",
+    "import_script",
     "divider:import-bar-files",
     "import_advanced",
     "import_local",

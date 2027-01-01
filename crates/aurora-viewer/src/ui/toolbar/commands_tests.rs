@@ -5939,6 +5939,7 @@ fn build_import_lists_the_quick_imports_then_the_advanced_import_local_files_and
         ("import-menu-sounds", "import_sound"),
         ("import-menu-materials", "import_material"),
         ("import-menu-meshes", "import_mesh"),
+        ("import-menu-scripts", "import_script"),
         ("toolbar-import-advanced", "import_advanced"),
         ("toolbar-import-local", "import_local"),
         ("import-menu-options", "import_settings"),

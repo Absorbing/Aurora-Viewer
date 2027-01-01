@@ -2679,6 +2679,7 @@ fn floating_blocks_keep_one_place_per_command_and_any_of_them_is_deleted() {
             "import_sound",
             "import_material",
             "import_mesh",
+            "import_script",
             "divider:import-bar-files",
             "import_advanced",
             "import_local",

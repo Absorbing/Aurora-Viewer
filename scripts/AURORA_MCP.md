@@ -410,9 +410,22 @@ that parent, defaulting to the inventory root. A destination moves the
 source items, uploads and additional inventory UUIDs specified in each
 package's `sort` list. Omit the folder to leave inventory where it is.
 
+For precise placement, pass `"rez_path":"vertical"` to `aurora_rez` or
+inside the `plan` of `aurora_install`. The ray starts two metres above
+the requested point and ends at it, independent of the camera. The default
+`camera` path keeps the existing ray from the viewer. The simulator may
+move the initial placement. Check the candidate before editing it.
+An install confirms the item's identity, then sets the exact transform.
+
+Pass `"tolerance_mm":5` to `aurora_verify` or inside the install `plan`
+for a 5 mm check. The allowed range is 1 to 50 whole millimetres. The
+same limit applies before cleanup and at the final check. Read each
+root's `position_error_mm` for its 3D distance from the request. This
+field is null when there was no expected position.
+
 The installer requires the rezzed object's properties to match the inventory
 item and owner. A grid that omits that identity can leave a rezzed object
-requiring manual inspection. A position must match within 5 cm, rotation
+requiring manual inspection. By default position must match within 5 cm, rotation
 within about 1 degree and root size within 1 cm per axis. The final check
 requests fresh object updates on the live grid, compares observed poses
 and requests fresh land impact. Texture submissions and script side effects require separate

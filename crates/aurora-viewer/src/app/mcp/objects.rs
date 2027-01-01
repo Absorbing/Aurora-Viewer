@@ -10,6 +10,33 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RezPath {
+    #[default]
+    Camera,
+    Vertical,
+}
+
+impl RezPath {
+    fn origin(self, target: Vec3, eye: impl FnOnce() -> Vec3) -> Vec3 {
+        match self {
+            Self::Camera => eye(),
+            Self::Vertical => target + Vec3::Z * 2.0,
+        }
+    }
+}
+
+#[test]
+fn mcp_vertical_rez_never_consults_the_camera() {
+    let target = Vec3::new(128., 10., 40.);
+    assert_eq!(
+        RezPath::Vertical.origin(target, || panic!("camera used")),
+        Vec3::new(128., 10., 42.)
+    );
+    assert_eq!(RezPath::default().origin(target, || Vec3::X), Vec3::X);
+}
+
 pub(super) struct Edit {
     action: Action,
     tool: Option<Box<BuildTool>>,
@@ -449,7 +476,7 @@ impl Edit {
                 rotation,
                 scale,
             } => transform(app, *object, *position, *rotation, *scale),
-            Action::Rez { item, position } => {
+            Action::Rez { item, position, rez_path } => {
                 if app.build.creation_pending() {
                     return Err("user_rezzing_check_world".into());
                 }
@@ -474,6 +501,8 @@ impl Edit {
                         return Ok(Step::Wait);
                     };
                     result["candidate"] = json!(true);
+                    result["rez_path"] = json!(rez_path);
+                    result["position_error_mm"] = json!(pos.distance(target) * 1000.0);
                     return Ok(Step::Finish(result));
                 }
                 let inv = &app.world.inventory;
@@ -485,7 +514,7 @@ impl Edit {
                 let command = crate::app::inventory_drag::mcp_rez(
                     &app.world,
                     key,
-                    app.camera.position,
+                    rez_path.origin(target, || app.camera.position),
                     target,
                     app.settings.build.rez_under_land_group,
                 )?;

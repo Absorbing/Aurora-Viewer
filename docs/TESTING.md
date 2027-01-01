@@ -2897,6 +2897,7 @@ when unfocused") is ignored during a screenshot.
 | `AURORA_DEMO_COLOR_PICKER=<mode>` | Colour picker and gestures offline |
 | `AURORA_DEMO_SCRIPTS=<mode>` | Editing and saving scripts offline, including `object-error` for compile recovery |
 | `AURORA_DEMO_SCRIPT_RECOVERY=1\|recover\|edit` | Copies of unsaved scripts and their recovery at login |
+| `AURORA_DEMO_LSL_IMPORT` | Absolute path to a local UTF-8 .lsl file. At frame 300, exercise the desktop drop handler and inspect the new Scripts item. Set `AURORA_DEMO_LSL_REVIEW=1` to show the menu review window instead. The offline simulator stores source without compiling it. |
 | `AURORA_DEMO_EDITOR_SYNC=1\|<port>` | External script editor sync with a local demo editor |
 | `AURORA_DEMO_LSL_BRIDGE=1` | Messages of the Firestorm LSL bridge (hidden) |
 | `AURORA_DEMO_MOVELOCK=<mode>` | Bridge lifecycle/lock and native sitting choice; see details below |

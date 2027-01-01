@@ -148,6 +148,7 @@ pub enum Action {
     /// The Aurora AO window (the pose menu, for the moves it lacks).
     OpenAo,
     Choose(Choice),
+    Scripts,
     Folder,
     Start,
     StartFor(Choice),

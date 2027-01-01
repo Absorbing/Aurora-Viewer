@@ -75,6 +75,7 @@ pub const COMMANDS: &[Command] = commands![
     "import_animation", "run", "toolbar-import-animations", true;
     "import_material", "droplet-filled", "toolbar-import-materials", true;
     "import_mesh", "cube-3d-sphere", "toolbar-import-meshes", true;
+    "import_script", "code", "import-menu-scripts", true;
     "import_local", "eye-filled", "toolbar-import-local", true;
     // the quick import bar's Folder and Settings as buttons (human
     // request, 2026-11-25), with the bar's icons (imports/ui/launcher.rs)

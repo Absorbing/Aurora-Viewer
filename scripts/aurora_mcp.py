@@ -80,8 +80,12 @@ tool("quote", "Estimate upload cost and mesh land impact without payment. Files 
 tool("upload", "Upload one texture, mesh or glTF PBR material. Rechecks quote and reserves L$ before payment. "
      "Give max_cost in whole L$. Do not retry an uncertain result. Returns inventory item IDs.",
      dict(spec=ASSET, max_cost=U32), "spec max_cost")
-tool("rez", "Rez a copyable inventory object at a region point in metres. Inspect the returned candidate before editing.",
-     dict(item=UUID, position=POS), "item position")
+REZ_PATH = {**choice("camera", "vertical"), "description": "Use vertical for a ray from 2 m above the target, independent of the viewer camera. Default camera."}
+TOLERANCE = {"type": "integer", "minimum": 1, "maximum": 50, "default": 50,
+             "description": "Maximum 3D position error in millimetres. Use 5 for precision placement."}
+tool("rez", "Rez a copyable inventory object at a region point in metres. Choose rez_path vertical for camera-independent placement. "
+     "Inspect the returned candidate before editing. Use transform and verify for precise final placement.",
+     dict(item=UUID, position=POS, rez_path=REZ_PATH), "item position")
 tool("apply", "Apply a texture or PBR material inventory item to one zero-based face of a prim.",
      dict(object=UUID, item=UUID, kind=choice("texture", "material"), face={**U32, "maximum": 255}), "object item kind face")
 tool("transform", "Set position in metres (region or worn edit space from inspect), rotation quaternion [x,y,z,w] or size in metres. Roots move the linkset.",
@@ -161,7 +165,8 @@ PACKAGE = schema(dict(name=TEXT, position=POS, rotation=vector(4), scale=POS, it
                       mesh={**ASSET, "properties": {**ASSET["properties"], "kind": choice("mesh")}},
                       faces=array(FACE, 64), scripts=array(SETUP, 16), remove=array(CLEANUP, 16), sort=array(UUID, 96)),
                  "name position")
-PLAN = schema(dict(name=TEXT, max_cost=U32, folder=FOLDER, packages=array(PACKAGE, 64, 1)), "name packages")
+PLAN = schema(dict(name=TEXT, max_cost=U32, folder=FOLDER, rez_path=REZ_PATH, tolerance_mm=TOLERANCE,
+                   packages=array(PACKAGE, 64, 1)), "name packages")
 tool("folders", "Find loaded writable inventory folders. Use the id, parent and name to disambiguate. Pages of 50.",
      dict(query=STR, offset=U32))
 tool("organize", "Move up to 128 inventory items. Use folder {id} or {name, parent?} to find or create one folder. "
@@ -171,10 +176,12 @@ tool("remove_script", "Remove only a specific setup script from a prim. Requires
      "Checks a fresh listing before and after. This is destructive. Never guess a script to remove.",
      dict(object=UUID, item=UUID, name=TEXT), "object item name")
 tool("verify", "Check distinct world roots against optional expected position, quaternion and scale. "
-     "Requests fresh simulator land impact and totals it once per root.", dict(targets=array(TARGET, 64, 1)), "targets")
+     "Set tolerance_mm for position, check position_error_mm per root. Requests fresh simulator land impact.",
+     dict(targets=array(TARGET, 64, 1), tolerance_mm=TOLERANCE), "targets")
 tool("install", "Start an asynchronous package installation. Poll aurora_report with the returned job. "
      "Each package requires one of item (copyable object), mesh (upload spec), or object (existing root), and a region position. "
      "max_cost bounds all uploads and defaults to zero. faces and scripts apply to the root. "
+     "Set plan.rez_path to vertical and plan.tolerance_mm to 5 for a precise camera-independent batch. "
      "Scripts persist unless setup_ms explicitly requests timed cleanup after placement. remove requires exact task IDs. "
      "With folder {id} or {name,parent?}, sort the source inventory items plus explicit sort IDs. "
      "Stops at the first failure. Check the report before any retry.", dict(plan=PLAN), "plan")
@@ -389,6 +396,13 @@ def call(name, args):
     if not isinstance(args, dict) or set(args) - spec["properties"].keys() or set(spec["required"]) - args.keys():
         raise ValueError("arguments")
     op = name.removeprefix("aurora_")
+    if op in ("rez", "verify", "install"):
+        settings = args["plan"] if op == "install" else args
+        if not isinstance(settings, dict) or settings.get("rez_path", "camera") not in ("camera", "vertical"):
+            raise ValueError("rez_path")
+        mm = settings.get("tolerance_mm", 50)
+        if type(mm) is not int or not 1 <= mm <= 50:
+            raise ValueError("tolerance_mm")
     if "screenshot" in args:
         validate_view(args["screenshot"])
     if "wait_until_free_ms" in args:

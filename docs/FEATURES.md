@@ -311,6 +311,12 @@ simulator's physics.
 
 ## Creator tools
 
+- **LSL scripts** in Build > Import lets you pick up to 16 local files.
+  Preview the source and edit each name and description. Choose a destination,
+  permissions, compiler and whether to open the saved scripts. For a direct
+  import, drop a UTF-8 `.lsl` file on the viewer window. It creates a new
+  item in Scripts named after the file without its extension. A matching
+  name never replaces an existing item. Neither path runs the script.
 - **MCP control** under World lets a paired local client build while you
   continue using the viewer. Set an upload folder and a shared session
   budget, check the pairing code and stop access from the same window.

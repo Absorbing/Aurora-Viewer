@@ -381,6 +381,7 @@ mod rlva_location_tests;
 mod rlva_selftest;
 mod safe_graphics;
 mod script_clicks;
+mod script_import;
 mod script_recovery;
 mod scripts;
 mod second_camera;
@@ -1681,6 +1682,7 @@ pub struct App {
     script_editors: ui::scripts::Editors,
     /// The scripts an earlier session left unsaved (app/script_recovery.rs).
     script_recovery: script_recovery::Recovery,
+    script_import: script_import::Importer,
     demo_script_sources: std::collections::HashMap<aurora_net::scripts::ScriptTarget, String>,
     demo_script_experiences: std::collections::HashMap<aurora_net::scripts::ScriptTarget, uuid::Uuid>,
     inventory_images: inventory_thumbnail::ImageJobs,
@@ -3186,6 +3188,7 @@ impl App {
             demo_documents: Default::default(),
             script_editors: Default::default(),
             script_recovery: Default::default(),
+            script_import: Default::default(),
             demo_script_sources: Default::default(),
             demo_script_experiences: Default::default(),
             inventory_images: Default::default(),
@@ -4042,9 +4045,10 @@ impl App {
                 name,
                 description,
                 source,
+                import,
             } = &cmd
             {
-                self.demo_create_script(*request, *parent, name, description, source);
+                self.demo_create_script(*request, *parent, name, description, source, *import);
                 return;
             }
             if let NetCommand::CreateInventoryItem {
@@ -4720,6 +4724,7 @@ impl App {
         self.mcp_finish_run(Some("logout".into()));
         self.mcp = Default::default();
         self.particle_inject = Default::default();
+        self.script_import = Default::default();
         self.portal_drop = None;
         self.portal_journey = None;
         // its teleport belongs to the session that held it
@@ -5124,7 +5129,16 @@ impl App {
             }
             return;
         }
+        if let NetEvent::ScriptImported { request, item, saved } = ev {
+            self.script_import_done(request, *item, saved);
+            return;
+        }
         if let NetEvent::InventoryContentSaved { request, item, result } = ev {
+            if let Err(reason) = &result
+                && self.script_import_failed(request, item, reason)
+            {
+                return;
+            }
             if self.script_recovery_saved(request, item, &result) {
                 return;
             }
@@ -10319,6 +10333,7 @@ impl App {
         self.demo_script_steps();
         self.demo_editor_sync_steps();
         self.demo_script_recovery_steps();
+        self.demo_script_import();
         self.world_click_demo_steps();
         self.object_menu_demo_steps();
         self.object_export_demo_steps();
@@ -13000,6 +13015,7 @@ impl App {
             }
             event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
         }
+        self.script_import_tick();
         self.mcp_tick();
         let locked = self.session_locked();
         // the window's state on Wayland has two readers, the mute when
@@ -20241,6 +20257,7 @@ impl App {
                     .import_block_pressed(&self.egui_ctx, self.settings.imports.use_import_bar);
                 self.egui_ctx.request_repaint();
             }
+            BarAction::ImportScripts => self.pick_lsl(),
             BarAction::ImportAdvanced => {
                 self.imports
                     .advanced_import(&self.scene.jobs, &self.egui_ctx, self.settings.imports.texture());
@@ -25063,6 +25080,7 @@ impl App {
                 self.show_task_notecards(&ctx, &p);
                 self.show_scripts(&ctx, &p);
                 self.show_script_recovery(&ctx, &p);
+                self.show_script_import(&ctx, &p);
                 for action in ui::inventory::task_drop::confirm(&ctx, &p, &mut self.task_transfer) {
                     self.apply_inventory_action(action);
                 }
@@ -30104,6 +30122,13 @@ impl ApplicationHandler for App {
             outside::Went::Outside => return,
             outside::Went::On => true,
         };
+        if !from_outside
+            && let WindowEvent::DroppedFile(path) = &event
+            && script_import::is_lsl(path)
+        {
+            self.drop_lsl(path.clone());
+            return;
+        }
         // before the windows and the world: both see the same button
         let event = self.read_command_click(event);
         self.typing_pointer.window_event(&event);

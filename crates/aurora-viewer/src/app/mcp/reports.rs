@@ -50,6 +50,10 @@ pub(super) struct Report {
     pub detail: Option<Value>,
     pub packages: Vec<Row>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rez_path: Option<super::objects::RezPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance_mm: Option<super::operations::Tolerance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interactive: Option<super::interactive::Build>,
     pub folder: Option<String>,
     pub land_impact: Option<f64>,
@@ -69,6 +73,8 @@ impl Report {
             error: None,
             detail: None,
             packages: Vec::new(),
+            rez_path: None,
+            tolerance_mm: None,
             interactive: None,
             folder: None,
             land_impact: None,

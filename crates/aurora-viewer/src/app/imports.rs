@@ -585,6 +585,7 @@ impl App {
         for action in actions {
             match action {
                 Action::Files => self.imports.choose_files(&self.scene.jobs, ctx, self.settings.imports.texture()),
+                Action::Scripts => self.pick_lsl(),
                 Action::Choose(choice) => self
                     .imports
                     .choose_type_files(&self.scene.jobs, ctx, self.settings.imports.texture(), choice),

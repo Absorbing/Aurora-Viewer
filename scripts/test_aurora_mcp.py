@@ -220,6 +220,24 @@ class Protocol(unittest.TestCase):
                 mcp.call("aurora_" + name, args)
                 ex.assert_called_once_with(dict(type=name, **args))
 
+    def test_precise_placement_paths_and_limits(self):
+        plan = dict(name="Display", packages=[dict(name="Board", item="id", position=[10, 20, 30])],
+                    rez_path="vertical", tolerance_mm=5)
+        with patch.object(mcp, "exchange", return_value={"ok": True}) as ex:
+            for op, args in [("install", dict(plan=plan)), ("verify", dict(targets=[{"object": "id"}], tolerance_mm=5)),
+                             ("rez", dict(item="id", position=[10, 20, 30], rez_path="vertical"))]:
+                mcp.call("aurora_" + op, args)
+                ex.assert_called_with(dict(type=op, **args))
+            ex.reset_mock()
+            for mm in (0, 51, 2.5, True, "5"):
+                with self.assertRaises(ValueError):
+                    mcp.call("aurora_install", dict(plan=dict(plan, tolerance_mm=mm)))
+                with self.assertRaises(ValueError):
+                    mcp.call("aurora_verify", dict(targets=[], tolerance_mm=mm))
+            with self.assertRaises(ValueError):
+                mcp.call("aurora_rez", dict(item="id", position=[1, 2, 3], rez_path="other"))
+            ex.assert_not_called()
+
     def test_install_and_poll_no_duplicate_dispatch(self):
         plan = {"name": "Showroom", "packages": [{"name": "Floor", "item": "id", "position": [1, 2, 3]}]}
         with patch.object(mcp, "exchange", side_effect=[{"ok": True, "job": "j"},

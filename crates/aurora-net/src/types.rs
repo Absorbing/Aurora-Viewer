@@ -1577,6 +1577,12 @@ pub enum NetEvent {
         target: crate::scripts::ScriptTarget,
         result: Result<crate::scripts::ScriptSaved, String>,
     },
+    /// Imported source is saved even when the compiler reports errors.
+    ScriptImported {
+        request: Uuid,
+        item: Box<crate::inventory::InvItem>,
+        saved: crate::scripts::ScriptSaved,
+    },
     BridgeReply {
         request: Uuid,
         result: Result<crate::bridge::Ack, String>,
@@ -2786,17 +2792,19 @@ pub enum NetCommand {
         data: Vec<u8>,
         permissions: Option<crate::inventory::upload::Permissions>,
     },
-    /// A recovered script (LLScriptRecoverQueue::recoverNext /
+    /// A recovered or imported script (LLScriptRecoverQueue::recoverNext /
     /// onCreateScript): CreateInventoryItem, then its text through
     /// UpdateScriptAgent, compiled for Mono. Answered by
     /// `InventoryContentSaved`, with the new item's id when it was created
-    /// but its text could not be saved.
+    /// but its text could not be saved. Successful file imports receive
+    /// `ScriptImported` to retain the compiler response as well.
     CreateScriptItem {
         request: Uuid,
         parent: Uuid,
         name: String,
         description: String,
         source: String,
+        import: Option<crate::scripts::InventoryImport>,
     },
     /// A new environment settings item holding `data` (LLSettingsVOBase::
     /// createInventoryItem): CreateInventoryItem, then the asset through

@@ -21,6 +21,10 @@ pub(super) struct Plan {
     pub(super) name: String,
     #[serde(default)]
     max_cost: i32,
+    #[serde(default)]
+    rez_path: objects::RezPath,
+    #[serde(default)]
+    tolerance_mm: super::operations::Tolerance,
     folder: Option<Folder>,
     packages: Vec<Package>,
 }
@@ -181,6 +185,8 @@ impl Plan {
         }
         let mut queue = VecDeque::new();
         let mut report = Report::new(self.name, app.demo);
+        report.rez_path = Some(self.rez_path);
+        report.tolerance_mm = Some(self.tolerance_mm);
         for (i, p) in self.packages.into_iter().enumerate() {
             let mut add = |task| queue.push_back((i, task));
             if let Some(mesh) = p.mesh {
@@ -265,6 +271,7 @@ impl Run {
             Task::Rez => Action::Rez {
                 item: item()?,
                 position: row.position,
+                rez_path: self.report.rez_path.unwrap_or_default(),
             },
             Task::Confirm => Action::ConfirmRez {
                 object: obj()?,
@@ -294,6 +301,7 @@ impl Run {
             }
             Task::Check => Action::Verify {
                 targets: vec![row.target()?],
+                tolerance_mm: self.report.tolerance_mm.unwrap_or_default(),
             },
             Task::Remove(c) => Action::RemoveScript {
                 object: obj()?,
@@ -338,6 +346,7 @@ impl Run {
             }
             Task::Final => Action::Verify {
                 targets: self.report.packages.iter().map(Row::target).collect::<Result<Vec<Target>, _>>()?,
+                tolerance_mm: self.report.tolerance_mm.unwrap_or_default(),
             },
         };
         self.report.phase = action.label().into();
@@ -426,6 +435,7 @@ impl Run {
             }
             "verify" => {
                 r.land_impact = result["land_impact"].as_f64();
+                r.observed = result["objects"].get(0).cloned();
                 for (n, cleanup) in self.setup.drain(..).rev() {
                     self.queue.push_front((n, Task::Remove(cleanup)))
                 }
@@ -484,7 +494,7 @@ impl App {
         let texture = Uuid::from_u128(8104);
         let p = self.world.agent.position;
         let pos = |x: f32| (p + Vec3::new(x, 3., 0.)).to_array();
-        let plan = json!({"name":"Aurora Plaza","folder":{"name":"Plaza inventory"},"packages":[
+        let plan = json!({"name":"Aurora Plaza","rez_path":"vertical","tolerance_mm":5,"folder":{"name":"Plaza inventory"},"packages":[
             {"name":"Information desk","item":item,"position":pos(-1.5),
              "scripts":[{"name":"Plaza setup","source":"default { state_entry() { } }","setup_ms":500}]},
             {"name":"Display stand","item":item,"position":pos(0.0),

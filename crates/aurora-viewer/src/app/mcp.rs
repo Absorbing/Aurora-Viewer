@@ -50,6 +50,8 @@ enum Action {
     },
     Verify {
         targets: Vec<operations::Target>,
+        #[serde(default)]
+        tolerance_mm: operations::Tolerance,
     },
     RemoveScript {
         object: Uuid,
@@ -189,6 +191,8 @@ enum Action {
     Rez {
         item: Uuid,
         position: [f32; 3],
+        #[serde(default)]
+        rez_path: objects::RezPath,
     },
     Transform {
         object: Uuid,
@@ -717,7 +721,7 @@ impl App {
             | Action::SetNextOwner { .. }
             | Action::RenameObject { .. }
             | Action::TakeCopy { .. } => Work::Creator(Box::new(creator::Change::new(action))),
-            Action::Verify { targets } => Work::Verify(operations::Verify::new(targets)),
+            Action::Verify { targets, tolerance_mm } => Work::Verify(operations::Verify::new(targets, tolerance_mm)),
             Action::FindScripts { object, offset } => Work::Search(Box::new(scripts::Search::new(object, offset.unwrap_or(0)))),
             Action::Organize { items, folder } => Work::Sort(Box::new(operations::Sort::new(items, folder))),
             Action::RemoveScript { object, item, name } => Work::ContentsChange(operations::ContentsChange::new(object, item, name, None)),

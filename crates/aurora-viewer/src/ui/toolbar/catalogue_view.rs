@@ -136,6 +136,7 @@ pub(super) fn category(command: &str) -> Category {
         | "ik_edit"
         | "import"
         | "import_advanced"
+        | "import_script"
         | "import_settings"
         | "blender_live" => Creation,
         "aurora_menu"
@@ -241,6 +242,7 @@ pub(super) fn alias(command: &str) -> Option<&'static str> {
         "menu:common-build/import-types/import-menu-sounds" => "import_sound",
         "menu:common-build/import-types/import-menu-materials" => "import_material",
         "menu:common-build/import-types/import-menu-meshes" => "import_mesh",
+        "menu:common-build/import-types/import-menu-scripts" => "import_script",
         "menu:common-build/import-types/toolbar-import-advanced" => "import_advanced",
         "menu:common-build/import-types/toolbar-import-local" => "import_local",
         "menu:common-build/import-types/import-menu-options" => "import_settings",

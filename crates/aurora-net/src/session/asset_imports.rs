@@ -176,6 +176,7 @@ struct SettingsCreate {
     /// UpdateSettingsAgentInventory and FetchInventory2.
     caps: (String, String),
     asset_type: i32,
+    script_import: Option<crate::scripts::CompileTarget>,
 }
 
 fn material_save_error(reason: String) -> Error {
@@ -631,6 +632,7 @@ impl Session<'_> {
                 data,
                 caps,
                 asset_type: 56,
+                script_import: None,
             },
         );
         self.send_main(&message, true);
@@ -685,6 +687,7 @@ impl Session<'_> {
                 data,
                 caps,
                 asset_type: 7,
+                script_import: None,
             },
         );
         self.send_main(&message, true);
@@ -694,7 +697,15 @@ impl Session<'_> {
     /// llfloaterscriptrecover.cpp): a script item under `parent` with
     /// PERM_MOVE | PERM_TRANSFER for the next owner and no transaction, its
     /// text uploaded once the callback names it (onCreateScript).
-    pub(super) fn create_script_item(&mut self, request: Uuid, parent: Uuid, name: String, description: String, source: String) {
+    pub(super) fn create_script_item(
+        &mut self,
+        request: Uuid,
+        parent: Uuid,
+        name: String,
+        description: String,
+        source: String,
+        import: Option<crate::scripts::InventoryImport>,
+    ) {
         let cap = self.main_cap("UpdateScriptAgent");
         let valid = !parent.is_nil() && !name.trim().is_empty() && name.len() <= 255 && source.len() <= crate::scripts::MAX_SOURCE;
         let Some(cap) = cap.filter(|_| valid && self.asset_imports.settings.len() < 8) else {
@@ -714,7 +725,10 @@ impl Session<'_> {
         message.agent_data.session_id = self.session_id();
         message.inventory_block.folder_id = parent;
         message.inventory_block.callback_id = callback;
-        message.inventory_block.next_owner_mask = SCRIPT_RECOVERY_NEXT_OWNER;
+        message.inventory_block.next_owner_mask = import.map_or(SCRIPT_RECOVERY_NEXT_OWNER, |i| i.permissions.next_owner);
+        if let Some(i) = import {
+            self.remember_creation_permissions(callback, parent, 10, i.permissions);
+        }
         // AT_LSL_TEXT, IT_LSL, NO_INV_SUBTYPE
         message.inventory_block.type_ = 10;
         message.inventory_block.inv_type = 10;
@@ -731,15 +745,17 @@ impl Session<'_> {
                 // the text goes up through UpdateScriptAgent alone
                 caps: (cap, String::new()),
                 asset_type: 10,
+                script_import: import.map(|i| i.compile),
             },
         );
         self.send_main(&message, true);
     }
 
-    /// onCreateScript / onSavedScript: the recovered text, compiled for Mono.
+    /// onCreateScript / onSavedScript: recover with the default VM, or import
+    /// with the VM the user chose.
     /// A script that does not compile is saved all the same, as the Legacy
     /// Viewer does (only an HTTP failure fails the recovery).
-    fn recovered_script_created(&mut self, pending: SettingsCreate, item: &InvItem) {
+    fn script_created(&mut self, pending: SettingsCreate, item: &InvItem) {
         let http = self.sh.caps_http.clone();
         let events = self.sh.events.clone();
         let mut item = item.clone();
@@ -749,20 +765,31 @@ impl Session<'_> {
                 item: item.id,
             };
             let options = crate::scripts::ScriptOptions {
-                compile: crate::scripts::CompileTarget::for_item(item.flags),
+                compile: pending
+                    .script_import
+                    .unwrap_or_else(|| crate::scripts::CompileTarget::for_item(item.flags)),
                 running: false,
                 experience: Uuid::nil(),
             };
             let source = String::from_utf8_lossy(&pending.data).into_owned();
-            let result = crate::scripts::save(&http, &pending.caps.0, target, options, source)
-                .await
-                .map(|saved| {
+            let result = match crate::scripts::save(&http, &pending.caps.0, target, options, source).await {
+                Ok(saved) => {
                     item.asset_id = saved.asset;
-                    item.clone()
-                });
+                    if pending.script_import.is_some() {
+                        let _ = events.send(NetEvent::ScriptImported {
+                            request: pending.request,
+                            item: Box::new(item),
+                            saved,
+                        });
+                        return;
+                    }
+                    Ok(item)
+                }
+                Err(reason) => Err(reason),
+            };
             let _ = events.send(NetEvent::InventoryContentSaved {
                 request: pending.request,
-                item: item.id,
+                item: target.item,
                 result,
             });
         });
@@ -784,7 +811,7 @@ impl Session<'_> {
             return;
         }
         if pending.asset_type == 10 {
-            self.recovered_script_created(pending, item);
+            self.script_created(pending, item);
             return;
         }
         if pending.asset_type == 56 && item.everyone_mask != PERM_COPY {

@@ -3932,7 +3932,8 @@ impl Session<'_> {
                 name,
                 description,
                 source,
-            } => self.create_script_item(request, parent, name, description, source),
+                import,
+            } => self.create_script_item(request, parent, name, description, source, import),
             NetCommand::CreateInventoryItem {
                 parent,
                 kind,

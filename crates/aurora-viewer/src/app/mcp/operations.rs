@@ -17,6 +17,25 @@ use std::{
 };
 use uuid::Uuid;
 
+/// A caller can tighten the existing placement check. Reject invalid values
+/// during plan deserialization, before any upload or inventory edit.
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize)]
+#[serde(try_from = "u16")]
+pub(super) struct Tolerance(u16);
+
+impl Default for Tolerance {
+    fn default() -> Self {
+        Self(50)
+    }
+}
+
+impl TryFrom<u16> for Tolerance {
+    type Error = &'static str;
+    fn try_from(mm: u16) -> Result<Self, Self::Error> {
+        (1..=50).contains(&mm).then_some(Self(mm)).ok_or("expected 1 to 50 mm")
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Target {
@@ -27,8 +46,11 @@ pub(super) struct Target {
 }
 
 impl Target {
-    fn matches(&self, p: Vec3, r: Quat, s: Vec3) -> bool {
-        self.position.is_none_or(|v| p.distance(Vec3::from_array(v)) <= 0.05)
+    fn error_mm(&self, p: Vec3) -> Option<f32> {
+        self.position.map(|v| p.distance(Vec3::from_array(v)) * 1000.)
+    }
+    fn matches(&self, p: Vec3, r: Quat, s: Vec3, tolerance: Tolerance) -> bool {
+        self.error_mm(p).is_none_or(|mm| mm <= f32::from(tolerance.0))
             && self.rotation.is_none_or(|v| {
                 let q = Quat::from_array(v);
                 q.is_finite() && q.length_squared() > 1e-10 && q.normalize().dot(r).abs() >= 0.999962
@@ -39,6 +61,7 @@ impl Target {
 
 pub(super) struct Verify {
     targets: Vec<Target>,
+    tolerance: Tolerance,
     started: Instant,
     stable: Option<Instant>,
     refresh: Option<(Instant, HashSet<Uuid>)>,
@@ -63,9 +86,10 @@ fn costs(reply: &Llsd, targets: &[Target]) -> Result<Vec<f64>, String> {
         .collect()
 }
 impl Verify {
-    pub fn new(targets: Vec<Target>) -> Self {
+    pub fn new(targets: Vec<Target>, tolerance: Tolerance) -> Self {
         Self {
             targets,
+            tolerance,
             started: Instant::now(),
             stable: None,
             refresh: None,
@@ -89,18 +113,18 @@ impl Verify {
                 return Err("distinct_world_roots_required".into());
             }
             local_ids.push(obj.key.local_id);
-            if !target.matches(obj.position, obj.rotation, obj.scale) {
+            let mut pose = json!({"object":id,"position":obj.position.to_array(),"rotation":obj.rotation.to_array(),"scale":obj.scale.to_array(),
+                "position_error_mm": target.error_mm(obj.position), "tolerance_mm":self.tolerance});
+            if !target.matches(obj.position, obj.rotation, obj.scale, self.tolerance) {
                 self.stable = None;
                 if self.tag.is_some() || self.started.elapsed() > Duration::from_secs(12) {
-                    return Ok(Step::Finish(
-                        json!({"ok":false,"error":"placement_mismatch","object":id,"position":obj.position.to_array(),"rotation":obj.rotation.to_array(),"scale":obj.scale.to_array()}),
-                    ));
+                    pose["ok"] = json!(false);
+                    pose["error"] = json!("placement_mismatch");
+                    return Ok(Step::Finish(pose));
                 }
                 return Ok(Step::Wait);
             }
-            poses.push(
-                json!({"object":id,"position":obj.position.to_array(),"rotation":obj.rotation.to_array(),"scale":obj.scale.to_array()}),
-            );
+            poses.push(pose);
         }
         if self.stable.get_or_insert_with(Instant::now).elapsed() < Duration::from_millis(750) {
             return Ok(Step::Wait);
@@ -484,9 +508,14 @@ mod tests {
     #[test]
     fn placement_compares_distance_and_quaternion_sign() {
         let t = target();
-        assert!(t.matches(Vec3::new(1.02, 2., 3.), -Quat::IDENTITY, Vec3::ONE));
-        assert!(!t.matches(Vec3::new(1.1, 2., 3.), Quat::IDENTITY, Vec3::ONE));
-        assert!(!t.matches(Vec3::new(1., 2., 3.), Quat::from_rotation_x(0.1), Vec3::ONE));
+        let default = Tolerance::default();
+        assert!(t.matches(Vec3::new(1.02, 2., 3.), -Quat::IDENTITY, Vec3::ONE, default));
+        assert!(!t.matches(Vec3::new(1.1, 2., 3.), Quat::IDENTITY, Vec3::ONE, default));
+        assert!(!t.matches(Vec3::new(1., 2., 3.), Quat::from_rotation_x(0.1), Vec3::ONE, default));
+        assert!(t.matches(Vec3::new(1.004, 2., 3.), Quat::IDENTITY, Vec3::ONE, Tolerance(5)));
+        assert!(!t.matches(Vec3::new(1.004, 2.004, 3.), Quat::IDENTITY, Vec3::ONE, Tolerance(5)));
+        assert!(serde_json::from_str::<Tolerance>("0").is_err());
+        assert!(serde_json::from_str::<Tolerance>("51").is_err());
     }
     #[test]
     fn missing_cost_is_not_zero() {

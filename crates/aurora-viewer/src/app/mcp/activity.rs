@@ -117,7 +117,7 @@ impl Entry {
             | RenameContent { object, .. }
             | RemoveScript { object, .. }
             | ConfirmRez { object, .. } => Some(*object),
-            Verify { targets } if targets.len() == 1 => Some(targets[0].object),
+            Verify { targets, .. } if targets.len() == 1 => Some(targets[0].object),
             Link { objects } => objects.first().copied(),
             _ => None,
         };
@@ -127,7 +127,7 @@ impl Entry {
         }
         row.targets = match action {
             Link { objects } => objects.clone(),
-            Verify { targets } => targets.iter().map(|t| t.object).collect(),
+            Verify { targets, .. } => targets.iter().map(|t| t.object).collect(),
             _ => row.object.into_iter().collect(),
         };
         match action {
@@ -183,7 +183,7 @@ impl Entry {
             Organize { folder, .. } => row.subject = folder.name.clone().or_else(|| folder.id.map(code)).unwrap_or_default(),
             Upload { spec, .. } => row.subject = spec.display_name().to_owned(),
             Install { plan } => row.subject.clone_from(&plan.name),
-            Rez { item: id, position } => {
+            Rez { item: id, position, .. } => {
                 row.subject = item(app, id);
                 row.info.push(xyz(*position))
             }
@@ -195,7 +195,7 @@ impl Entry {
             _ => {}
         }
         if let Some(run) = &app.mcp.run {
-            row.subject = if matches!(action, Verify { targets } if targets.len() > 1) {
+            row.subject = if matches!(action, Verify { targets, .. } if targets.len() > 1) {
                 run.report.name.clone()
             } else {
                 run.report.packages[run.report.index].name.clone()
