@@ -573,6 +573,8 @@ pub struct Renderer {
     pub capture_request: bool,
     /// Capture the 3D view without the interface (next frame) into `captured`.
     pub capture_scene: bool,
+    /// One scene readback after attachment rendering, before viewer windows.
+    pub capture_huds: bool,
     /// Last captured frame (width, height, RGBA8).
     pub captured: Option<(u32, u32, Vec<u8>)>,
     /// `order_pending` of the frame `captured` shows: `last_stats` may be a
@@ -1262,6 +1264,7 @@ impl Renderer {
             outside_events: Vec::new(),
             capture_request: false,
             capture_scene: false,
+            capture_huds: false,
             captured: None,
             captured_order_pending: false,
             film_request: None,
@@ -2472,6 +2475,7 @@ impl Renderer {
                     });
                     Some(crate::packet::Capture::Film(film.tag, spec, film.shutter))
                 }
+                None if self.capture_huds && self.can_capture => Some(crate::packet::Capture::Huds),
                 None => capture_for(self.capture_scene, self.capture_request, self.can_capture),
             },
         };

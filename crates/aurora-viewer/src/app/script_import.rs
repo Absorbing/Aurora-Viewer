@@ -26,13 +26,19 @@ use std::{
 use uuid::Uuid;
 
 const LIMIT: usize = 16;
-const WINDOW: &str = "script_import";
+mod lint;
+use crate::imports::ui::WINDOW;
+use crate::ui::scripts::{ImportHighlighter, ImportOutput, ImportProcessor, editing, settings::ScriptSettings};
 
-pub(super) fn is_lsl(path: &Path) -> bool {
+pub(crate) fn is_lsl(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("lsl"))
 }
 
 struct Draft {
+    id: Uuid,
+    issues: Vec<lint::Issue>,
+    result: Option<(String, Vec<String>)>,
+    colors: ImportHighlighter,
     file: String,
     name: String,
     description: String,
@@ -64,6 +70,10 @@ impl Draft {
             return Err(invalid());
         }
         Ok(Self {
+            id: Uuid::new_v4(),
+            issues: lint::check(&source),
+            result: None,
+            colors: Default::default(),
             file,
             name,
             description: String::new(),
@@ -74,6 +84,7 @@ impl Draft {
 
 #[derive(Clone, Copy)]
 struct Options {
+    preprocess: bool,
     folder: Uuid,
     rights: Rights,
     compile: CompileTarget,
@@ -81,6 +92,8 @@ struct Options {
 }
 
 struct Pending {
+    processed: Option<ImportOutput>,
+    draft: Uuid,
     request: Uuid,
     started: Instant,
     name: String,
@@ -89,14 +102,16 @@ struct Pending {
 
 type Loaded = Result<Vec<Draft>, String>;
 #[derive(Default)]
-pub(super) struct Importer {
+pub(crate) struct Importer {
+    processing: Option<ImportProcessor>,
+    editor: ScriptSettings,
     picker: Option<crossbeam_channel::Receiver<Loaded>>,
     drops: VecDeque<crossbeam_channel::Receiver<Loaded>>,
     drafts: Vec<Draft>,
     active: usize,
-    open: bool,
+    pub(crate) focused: bool,
     settings: Option<Options>,
-    queue: VecDeque<(Draft, Options)>,
+    queue: VecDeque<(Uuid, Options)>,
     pending: Option<Pending>,
 }
 
@@ -149,6 +164,7 @@ impl App {
             return None;
         }
         Some(Options {
+            preprocess: self.settings.script_editor.preprocessor,
             folder: actions::system(&w.inventory, 10)?,
             rights: self.settings.inventory.creation_permissions.scripts,
             compile: CompileTarget::Mono,
@@ -159,23 +175,23 @@ impl App {
     pub(super) fn pick_lsl(&mut self) {
         if self.lsl_defaults().is_none() {
             self.world.system_notice(tr!("lsl-import-unavailable"), Topic::Warning);
-        } else if self.script_import.picker.is_none() {
-            self.script_import.picker = Some(worker(&self.egui_ctx, None));
+        } else if self.imports.scripts.picker.is_none() {
+            self.imports.scripts.picker = Some(worker(&self.egui_ctx, None));
         }
     }
 
     pub(super) fn drop_lsl(&mut self, path: PathBuf) {
         if self.lsl_defaults().is_none() {
             self.world.system_notice(tr!("lsl-import-unavailable"), Topic::Warning);
-        } else if self.script_import.drops.len() + self.script_import.queue.len() >= LIMIT {
+        } else if self.imports.scripts.drops.len() + self.imports.scripts.drafts.len() >= LIMIT {
             self.world.system_notice(tr!("lsl-import-limit"), Topic::Warning);
         } else {
-            self.script_import.drops.push_back(worker(&self.egui_ctx, Some(vec![path])));
+            self.imports.scripts.drops.push_back(worker(&self.egui_ctx, Some(vec![path])));
         }
     }
 
     pub(super) fn script_import_tick(&mut self) {
-        let state = &self.script_import;
+        let state = &self.imports.scripts;
         if state.pending.is_none() && state.drops.is_empty() && state.picker.is_none() && state.queue.is_empty() {
             return;
         }
@@ -185,16 +201,18 @@ impl App {
             self.script_import_failed(pending.request, Uuid::nil(), tr!("script-save-unconfirmed"));
         }
         let Some(defaults) = self.lsl_defaults() else {
-            let s = &mut self.script_import;
+            let s = &mut self.imports.scripts;
             if !s.drops.is_empty() || s.picker.is_some() || !s.queue.is_empty() {
                 s.drops.clear();
                 s.picker = None;
                 s.queue.clear();
+                s.processing = None;
                 self.world.system_notice(tr!("lsl-import-unavailable"), Topic::Warning);
             }
             return;
         };
-        let s = &mut self.script_import;
+        let s = &mut self.imports.scripts;
+        s.editor.clone_from(&self.settings.script_editor);
         if let Some(result) = s.picker.as_ref().and_then(poll) {
             s.picker = None;
             match result {
@@ -204,7 +222,8 @@ impl App {
                     s.settings.get_or_insert(defaults);
                     s.active = s.drafts.len();
                     s.drafts.extend(files);
-                    widgets::open_floater(&self.egui_ctx, WINDOW, &mut s.open);
+                    s.focused = true;
+                    widgets::open_floater(&self.egui_ctx, WINDOW, &mut self.imports.open);
                 }
                 _ => {}
             }
@@ -214,38 +233,83 @@ impl App {
             match result {
                 Err(reason) => self.world.system_notice(reason, Topic::Warning),
                 Ok(drafts) => {
-                    for draft in drafts {
-                        if draft.valid() {
-                            s.queue.push_back((draft, defaults));
-                        } else {
-                            self.world.system_notice(tr!("lsl-import-metadata"), Topic::Warning);
-                        }
+                    if s.drafts.len() + drafts.len() > LIMIT {
+                        self.world.system_notice(tr!("lsl-import-limit"), Topic::Warning);
+                        continue;
                     }
+                    s.settings.get_or_insert(defaults);
+                    s.active = s.drafts.len();
+                    s.drafts.extend(drafts);
+                    s.focused = true;
+                    widgets::open_floater(&self.egui_ctx, WINDOW, &mut self.imports.open);
                 }
             }
         }
         if s.pending.is_some() {
             return;
         }
-        let Some((draft, options)) = s.queue.pop_front() else { return };
+        let Some(&(id, mut options)) = s.queue.front() else { return };
+        let Some(draft) = s.drafts.iter().find(|d| d.id == id && d.ready()) else {
+            s.queue.pop_front();
+            return;
+        };
+        let mut processed = None;
+        if options.preprocess {
+            let job = s.processing.get_or_insert_with(|| {
+                self.script_editors
+                    .prepare_import(draft.source.clone(), draft.name.clone(), s.editor.clone())
+            });
+            let (actions, result) = self.script_editors.poll_import(id, job);
+            if result.is_none() {
+                for action in actions {
+                    self.apply_script_action(action);
+                }
+                return;
+            }
+            s.processing = None;
+            match result {
+                Some(Ok(output)) => {
+                    if let Some(mono) = output.mono()
+                        && options.compile != CompileTarget::LslLuau
+                    {
+                        options.compile = if mono { CompileTarget::Mono } else { CompileTarget::Lsl2 };
+                    }
+                    for warning in output.warnings() {
+                        self.world.system_notice(warning.clone(), Topic::Warning);
+                    }
+                    processed = Some(output);
+                }
+                Some(Err(reason)) => {
+                    s.queue.pop_front();
+                    s.result(id, tr!("script-preproc-failed"), vec![reason]);
+                    return;
+                }
+                None => return,
+            }
+        }
+        s.queue.pop_front();
         if !actions::destination(&self.world.inventory, options.folder) || !draft.valid() {
             self.world.system_notice(tr!("lsl-import-unavailable"), Topic::Warning);
             return;
         }
         let request = Uuid::new_v4();
         let name = draft.name.trim().to_owned();
+        let source = processed.as_ref().map_or(draft.source.as_str(), ImportOutput::source).to_owned();
         s.pending = Some(Pending {
+            processed,
+            draft: id,
             request,
             started: Instant::now(),
             name: name.clone(),
             options,
         });
+        let description = draft.description.clone();
         self.send(NetCommand::CreateScriptItem {
             request,
             parent: options.folder,
             name,
-            description: draft.description,
-            source: draft.source,
+            description,
+            source,
             import: Some(InventoryImport {
                 compile: options.compile,
                 permissions: options.rights.permissions(),
@@ -254,9 +318,12 @@ impl App {
     }
 
     pub(super) fn script_import_failed(&mut self, request: Uuid, item: Uuid, reason: &str) -> bool {
-        let Some(pending) = self.script_import.pending.take_if(|p| p.request == request) else {
+        let Some(pending) = self.imports.scripts.pending.take_if(|p| p.request == request) else {
             return false;
         };
+        self.imports
+            .scripts
+            .result(pending.draft, tr!("script-save-unconfirmed"), vec![reason.to_owned()]);
         let warning = if item.is_nil() { "" } else { tr!("lsl-import-placeholder") };
         self.world
             .system_notice(format!("{} · {reason} {warning}", pending.name), Topic::Warning);
@@ -264,13 +331,26 @@ impl App {
     }
 
     pub(super) fn script_import_done(&mut self, request: Uuid, item: InvItem, saved: ScriptSaved) {
-        let Some(pending) = self.script_import.pending.take_if(|p| p.request == request) else {
+        let Some(pending) = self.imports.scripts.pending.take_if(|p| p.request == request) else {
             return;
         };
         if item.owner != self.world.agent_id || item.parent != pending.options.folder || item.asset_type != 10 || item.id.is_nil() {
             self.world.system_notice(tr!("script-save-unconfirmed"), Topic::Warning);
             return;
         }
+        let status = if !saved.compiled {
+            tr!("lsl-import-failed")
+        } else if saved.checked {
+            tr!("script-saved")
+        } else {
+            tr!("script-saved-not-compiled")
+        };
+        let errors = saved
+            .errors
+            .iter()
+            .map(|e| pending.processed.as_ref().map_or_else(|| e.clone(), |p| p.diagnostic(e)))
+            .collect();
+        self.imports.scripts.result(pending.draft, status, errors);
         let id = item.id;
         let name = item.name.clone();
         if self.demo {
@@ -303,7 +383,7 @@ impl App {
             self.world
                 .system_notice(format!("{name} · {status}\n{}", saved.errors.join("\n")), Topic::Warning);
         }
-        if pending.options.edit || !saved.compiled {
+        if pending.options.edit {
             self.open_script(ScriptTarget {
                 object: Uuid::nil(),
                 item: id,
@@ -319,180 +399,291 @@ impl App {
             return;
         };
         if std::env::var_os("AURORA_DEMO_LSL_REVIEW").is_some() {
-            self.script_import.picker = Some(worker(&self.egui_ctx, Some(vec![path])));
+            self.imports.scripts.picker = Some(worker(&self.egui_ctx, Some(vec![path])));
         } else {
             self.drop_lsl(path);
         }
     }
+}
 
-    pub(super) fn show_script_import(&mut self, ctx: &egui::Context, p: &Palette) {
-        if !self.script_import.open {
+impl Draft {
+    fn ready(&self) -> bool {
+        self.result.is_none() && self.valid() && !self.issues.iter().any(|i| i.error)
+    }
+    fn status(&self, p: &Palette) -> (&str, egui::Color32) {
+        if let Some((label, errors)) = &self.result {
+            (label, if errors.is_empty() { p.teal } else { p.danger })
+        } else if !self.ready() {
+            (tr!("lsl-lint-errors"), p.danger)
+        } else if self.issues.is_empty() {
+            (tr!("lsl-lint-ok"), p.teal)
+        } else {
+            (tr!("lsl-lint-warn"), p.amber)
+        }
+    }
+}
+
+impl Importer {
+    fn result(&mut self, id: Uuid, label: &str, errors: Vec<String>) {
+        if let Some(d) = self.drafts.iter_mut().find(|d| d.id == id) {
+            d.result = Some((label.to_string(), errors));
+        }
+    }
+
+    pub(crate) fn stage(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if self.drops.len() + self.drafts.len() <= LIMIT {
+            self.drops.push_back(worker(ctx, Some(vec![path])));
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.pending.is_some() || !self.queue.is_empty()
+    }
+
+    pub(crate) fn rows(&mut self, ui: &mut egui::Ui, p: &Palette, rail: bool) {
+        if self.drafts.is_empty() {
             return;
         }
-        let Some(defaults) = self.lsl_defaults() else { return };
-        let s = &mut self.script_import;
-        let Some(options) = &mut s.settings else { return };
-        let mut window = widgets::Floater::new(WINDOW, tr!("lsl-import-title"), egui::pos2(68., 90.), vec2(500., 569.))
-            .framed_header("code")
-            .title_state(p.teal, tr!("import-free"))
-            .width_only();
-        window.min_size = vec2(410., 290.);
-        let mut add = false;
-        let mut upload = false;
-        let mut cancel = false;
-        window.show(ctx, p, &mut s.open, |ui| {
-            egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 14)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 5.;
-                let inv = &self.world.inventory;
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(tr!("import-files")).size(15.).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        add = ui
-                            .add_enabled(
-                                s.picker.is_none() && s.drafts.len() < LIMIT,
-                                egui::Button::new(tr!("import-choose-files")),
-                            )
-                            .clicked();
-                    });
-                });
-                let mut remove = None;
-                egui::ScrollArea::vertical().id_salt("lsl_files").max_height(95.).show(ui, |ui| {
-                    for (i, draft) in s.drafts.iter().enumerate() {
-                        ui.push_id(i, |ui| {
-                            ui.horizontal(|ui| {
-                                let color = if i == s.active {
-                                    p.on_accent
-                                } else if draft.valid() {
-                                    p.ink
-                                } else {
-                                    p.amber
-                                };
-                                let label = egui::Button::selectable(i == s.active, RichText::new(&draft.file).color(color)).truncate();
-                                if ui
-                                    .add_sized([ui.available_width() - 100., 26.], label)
-                                    .on_hover_text(&draft.file)
-                                    .clicked()
-                                {
-                                    s.active = i;
-                                }
-                                if ui
-                                    .add_sized([ui.available_width(), 26.], egui::Button::new(tr!("common-remove")))
-                                    .clicked()
-                                {
-                                    remove = Some(i);
-                                }
-                            });
-                        });
-                    }
-                });
-                if let Some(i) = remove {
-                    s.drafts.remove(i);
-                    s.active = s
-                        .active
-                        .saturating_sub(usize::from(i < s.active))
-                        .min(s.drafts.len().saturating_sub(1));
+        ui.add_space(5.);
+        ui.horizontal(|ui| {
+            if rail {
+                if ui
+                    .small_button(if self.focused { "‹" } else { "{}" })
+                    .on_hover_text(tr!("import-menu-scripts"))
+                    .clicked()
+                {
+                    self.focused = !self.focused;
                 }
-                let Some(draft) = s.drafts.get_mut(s.active) else {
-                    cancel = true;
-                    return;
-                };
-                ui.push_id(s.active, |ui| {
-                    ui.add_space(5.);
-                    ui.label(tr!("common-name"));
-                    field(ui, &mut draft.name, 63, tr!("import-name-help"));
-                    ui.add_space(3.);
-                    ui.label(tr!("common-description"));
-                    field(ui, &mut draft.description, 127, tr!("import-description-hint"));
-                    ui.add_space(5.);
-                    ui.horizontal(|ui| {
-                        let response = ui.button(tr!("lsl-import-preview"));
-                        ui.label(
-                            RichText::new(tr!(
-                                "lsl-import-lines",
-                                lines = draft.source.lines().count(),
-                                bytes = draft.source.len()
-                            ))
-                            .size(12.)
-                            .color(p.muted),
-                        );
-                        egui::Popup::menu(&response).show(|ui| {
-                            ui.set_width(450.);
-                            egui::ScrollArea::both().max_height(260.).show(ui, |ui| {
-                                let preview: String = draft.source.chars().take(4096).collect();
-                                ui.monospace(preview);
-                            });
-                        });
-                    });
-                });
-                ui.add_space(10.);
-                ui.label(RichText::new(tr!("lsl-import-options")).size(15.).strong());
-                ui.add_space(4.);
-                destination(ui, p, inv, &mut options.folder, defaults.folder);
-                ui.horizontal_wrapped(|ui| {
-                    for (target, label) in [
-                        (CompileTarget::Mono, tr!("script-target-mono")),
-                        (CompileTarget::Lsl2, tr!("script-target-lsl2")),
-                        (CompileTarget::LslLuau, tr!("script-target-lsl-luau")),
-                    ] {
-                        widgets::radio_value(ui, p, &mut options.compile, target, label).on_hover_text(tr!("script-target-hint"));
-                    }
-                });
-                ui.add_space(5.);
-                ui.label(RichText::new(tr!("import-next-owner")).color(p.muted));
-                let rights = &mut options.rights;
-                ui.horizontal_wrapped(|ui| {
-                    widgets::checkbox(ui, p, &mut rights.modify, tr!("common-modify"));
-                    widgets::checkbox(ui, p, &mut rights.copy, tr!("common-copy"));
-                    if !rights.copy {
-                        rights.transfer = true;
-                    }
-                    ui.add_enabled_ui(rights.copy, |ui| {
-                        widgets::checkbox(ui, p, &mut rights.transfer, tr!("common-transfer"));
-                    });
-                });
-                ui.horizontal_wrapped(|ui| {
-                    widgets::checkbox(ui, p, &mut rights.share_group, tr!("import-share-group"));
-                    widgets::checkbox(ui, p, &mut rights.everyone_copy, tr!("import-everyone-copy"));
-                });
-                ui.add_space(6.);
-                widgets::checkbox(ui, p, &mut options.edit, tr!("lsl-import-edit"));
-                let valid = s.drafts.iter().all(Draft::valid);
-                let folder_ok = actions::destination(inv, options.folder);
-                if !valid {
-                    ui.colored_label(p.amber, tr!("lsl-import-metadata"));
-                } else if !folder_ok {
-                    ui.colored_label(p.amber, tr!("common-folder-not-found"));
-                } else {
-                    ui.label(RichText::new(tr!("lsl-import-policy")).size(12.).color(p.muted));
+            } else {
+                let width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
+                if ui
+                    .add_sized([width, 31.], egui::Button::selectable(!self.focused, tr!("lsl-other-assets")))
+                    .clicked()
+                {
+                    self.focused = false;
                 }
-                ui.add_space(8.);
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let label = tr!("lsl-import-count", count = s.drafts.len());
-                        ui.add_enabled_ui(
-                            valid && folder_ok && s.picker.is_none() && s.queue.is_empty() && s.pending.is_none(),
-                            |ui| {
-                                upload = widgets::primary_button_sized(ui, p, &label, vec2(150., 30.)).clicked();
-                            },
-                        );
-                        cancel = ui.add_sized([92., 30.], egui::Button::new(tr!("common-cancel"))).clicked();
+                let label = format!("{}  {}", tr!("import-menu-scripts"), self.drafts.len());
+                if ui.add_sized([width, 31.], egui::Button::selectable(self.focused, label)).clicked() {
+                    self.focused = true;
+                }
+            }
+        });
+        if !self.focused {
+            return;
+        }
+        let busy = self.busy();
+        let mut remove = None;
+        crate::ui::scroll_area::ScrollArea::vertical()
+            .id_salt("script_queue")
+            .max_height(ui.available_height().max(80.))
+            .show(ui, |ui| {
+                for (i, d) in self.drafts.iter().enumerate() {
+                    let (status, color) = d.status(p);
+                    ui.push_id(d.id, |ui| {
+                        ui.horizontal(|ui| {
+                            let name = if rail { format!("{}", i + 1) } else { d.file.clone() };
+                            let selected = i == self.active;
+                            let button =
+                                egui::Button::selectable(selected, RichText::new(name).color(if selected { p.on_accent } else { color }))
+                                    .truncate();
+                            if ui
+                                .add_sized([(ui.available_width() - if rail { 0. } else { 86. }).max(18.), 31.], button)
+                                .on_hover_text(&d.file)
+                                .clicked()
+                            {
+                                self.active = i
+                            }
+                            if !rail && ui.add_enabled(!busy, egui::Button::new(tr!("common-remove"))).clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                        if !rail {
+                            ui.label(RichText::new(status).small().color(color));
+                            ui.add_space(5.);
+                        }
                     });
+                }
+            });
+        if let Some(i) = remove {
+            self.drafts.remove(i);
+            self.active = self
+                .active
+                .saturating_sub(usize::from(i < self.active))
+                .min(self.drafts.len().saturating_sub(1));
+            self.focused = !self.drafts.is_empty();
+        }
+    }
+
+    pub(crate) fn settings(&mut self, ui: &mut egui::Ui, p: &Palette, inv: &Inventory) {
+        let s = self;
+        let busy = s.busy();
+        let Some(folder) = actions::system(inv, 10) else { return };
+        let Some(options) = s.settings.as_mut() else { return };
+        let Some(draft) = s.drafts.get_mut(s.active) else { return };
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.push_id(draft.id, |ui| {
+                ui.label(RichText::new(&draft.file).size(16.).strong());
+                ui.label(tr!("common-name"));
+                field(ui, &mut draft.name, 63, tr!("import-name-help"));
+                ui.label(tr!("common-description"));
+                field(ui, &mut draft.description, 127, tr!("import-description-hint"));
+            });
+            ui.add_space(10.);
+            ui.label(RichText::new(tr!("lsl-import-options")).size(15.).strong());
+            ui.add_space(4.);
+            destination(ui, p, inv, &mut options.folder, folder);
+            ui.horizontal_wrapped(|ui| {
+                for (target, label) in [
+                    (CompileTarget::Mono, tr!("script-target-mono")),
+                    (CompileTarget::Lsl2, tr!("script-target-lsl2")),
+                    (CompileTarget::LslLuau, tr!("script-target-lsl-luau")),
+                ] {
+                    widgets::radio_value(ui, p, &mut options.compile, target, label).on_hover_text(tr!("script-target-hint"));
+                }
+            });
+            ui.add_space(5.);
+            ui.label(RichText::new(tr!("import-next-owner")).color(p.muted));
+            let rights = &mut options.rights;
+            ui.horizontal_wrapped(|ui| {
+                widgets::checkbox(ui, p, &mut rights.modify, tr!("common-modify"));
+                widgets::checkbox(ui, p, &mut rights.copy, tr!("common-copy"));
+                if !rights.copy {
+                    rights.transfer = true;
+                }
+                ui.add_enabled_ui(rights.copy, |ui| {
+                    widgets::checkbox(ui, p, &mut rights.transfer, tr!("common-transfer"));
+                });
+            });
+            ui.horizontal_wrapped(|ui| {
+                widgets::checkbox(ui, p, &mut rights.share_group, tr!("import-share-group"));
+                widgets::checkbox(ui, p, &mut rights.everyone_copy, tr!("import-everyone-copy"));
+            });
+            ui.add_space(6.);
+            widgets::checkbox(ui, p, &mut options.preprocess, tr!("script-preferences-preprocessor"));
+            widgets::checkbox(ui, p, &mut options.edit, tr!("lsl-import-edit"));
+        });
+        ui.add_space(12.);
+        ui.label(RichText::new(tr!("lsl-import-policy")).color(p.muted));
+        if !draft.valid() {
+            ui.colored_label(p.amber, tr!("lsl-import-metadata"));
+        }
+        if !actions::destination(inv, options.folder) {
+            ui.colored_label(p.amber, tr!("common-folder-not-found"));
+        }
+    }
+
+    pub(crate) fn footer(&mut self, ui: &mut egui::Ui, p: &Palette, inv: &Inventory) {
+        let Some(options) = self.settings else { return };
+        let n = self.drafts.iter().filter(|d| d.ready()).count();
+        ui.horizontal_centered(|ui| {
+            ui.colored_label(p.teal, tr!("import-free"));
+            if self.busy() {
+                ui.spinner();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled_ui(n > 0 && !self.busy() && actions::destination(inv, options.folder), |ui| {
+                    if widgets::primary_button_sized(ui, p, &tr!("lsl-import-count", count = n), vec2(145., 32.)).clicked() {
+                        self.queue.extend(self.drafts.iter().filter(|d| d.ready()).map(|d| (d.id, options)));
+                        ui.ctx().request_repaint();
+                    }
                 });
             });
         });
-        if upload {
-            s.queue.extend(s.drafts.drain(..).map(|draft| (draft, *options)));
-            ctx.request_repaint();
+    }
+
+    pub(crate) fn preview(&mut self, ui: &mut egui::Ui, p: &Palette, expanded: &mut bool) {
+        let busy = self.busy();
+        let Some(d) = self.drafts.get_mut(self.active) else { return };
+        let id = ui.scope_id().with(d.id);
+        let mut jump = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(tr!("lsl-import-preview")).strong());
+            ui.label(
+                RichText::new(tr!("lsl-import-lines", lines = d.source.lines().count(), bytes = d.source.len()))
+                    .small()
+                    .color(p.muted),
+            );
+            if ui.button(if *expanded { tr!("lsl-contract") } else { tr!("lsl-expand") }).clicked() {
+                *expanded = !*expanded;
+            }
+        });
+        let (label, color) = d.status(p);
+        ui.colored_label(color, label);
+        if !d.issues.is_empty() || d.result.as_ref().is_some_and(|(_, errors)| !errors.is_empty()) {
+            crate::ui::scroll_area::ScrollArea::vertical()
+                .id_salt((id, "issues"))
+                .max_height(95.)
+                .show(ui, |ui| {
+                    for item in &d.issues {
+                        let label =
+                            RichText::new(format!("{}  {}", item.line, item.message)).color(if item.error { p.danger } else { p.amber });
+                        if ui.selectable_label(false, label).clicked() {
+                            jump = Some((item.line - 1, 0));
+                        }
+                    }
+                    if let Some((_, errors)) = &d.result {
+                        for e in errors {
+                            if ui.selectable_label(false, RichText::new(e).color(p.danger)).clicked() {
+                                jump = editing::error_location(e);
+                            }
+                        }
+                    }
+                });
         }
-        if upload || cancel || !s.open {
-            s.open = false;
-            s.settings = None;
-            s.drafts.clear();
-            s.picker = None;
-        } else if add {
-            self.pick_lsl();
+        if let Some((line, col)) = jump {
+            let at = editing::line_cursor(&d.source, line, col);
+            editing::select(ui.ctx(), id, at..at, true);
         }
+        let settings = &self.editor;
+        let font = egui::FontId::monospace(settings.font_size.clamp(8., 32.));
+        crate::ui::scroll_area::ScrollArea::both()
+            .id_salt((id, "code"))
+            .auto_shrink([false, false])
+            .show_viewport(ui, |ui, viewport| {
+                ui.horizontal_top(|ui| {
+                    let (gutter, _) = ui.allocate_exact_size(vec2(44., 1.), egui::Sense::hover());
+                    let mut layout = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _: f32| {
+                        let mut job = d.colors.custom(text.as_str(), p, font.clone(), settings, "", false, false, false);
+                        job.wrap.max_width = f32::INFINITY;
+                        ui.fonts_mut(|f| f.layout_job(job))
+                    };
+                    let out = egui::TextEdit::multiline(&mut d.source)
+                        .id(id)
+                        .code_editor()
+                        .interactive(!busy)
+                        .layouter(&mut layout)
+                        .desired_width(f32::INFINITY)
+                        .min_size(vec2(0., viewport.height()))
+                        .frame(egui::Frame::NONE)
+                        .show(ui);
+                    if out.response.changed() {
+                        d.result = None;
+                        d.issues = lint::check(&d.source);
+                    }
+                    if jump.is_some() {
+                        let rect = out
+                            .galley
+                            .pos_from_cursor(editing::cursor(ui.ctx(), id).primary)
+                            .translate(out.galley_pos.to_vec2());
+                        ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                    }
+                    for (i, row) in out.galley.rows.iter().enumerate() {
+                        let y = out.galley_pos.y + row.pos.y;
+                        if y > ui.clip_rect().bottom() {
+                            break;
+                        }
+                        if y + row.height() >= ui.clip_rect().top() {
+                            ui.painter().text(
+                                egui::pos2(gutter.right() - 4., y),
+                                egui::Align2::RIGHT_TOP,
+                                (i + 1).to_string(),
+                                font.clone(),
+                                p.muted,
+                            );
+                        }
+                    }
+                });
+            });
     }
 }
 
@@ -524,7 +715,7 @@ fn destination(ui: &mut egui::Ui, p: &Palette, inv: &Inventory, selected: &mut U
                 *selected = parent;
             }
             let order = ui::inventory::view::picker_order(ui.ctx(), inv);
-            egui::ScrollArea::vertical().max_height(220.).show(ui, |ui| {
+            crate::ui::scroll_area::ScrollArea::vertical().max_height(220.).show(ui, |ui| {
                 for &id in order.children(current) {
                     if actions::destination(inv, id) && ui::menu::item(ui, p, "folder-filled", &ui::inventory::folder_name(inv, id)) {
                         *selected = id;
@@ -538,6 +729,44 @@ fn destination(ui: &mut egui::Ui, p: &Palette, inv: &Inventory, selected: &mut U
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_import_rechecks_the_draft_and_leaves_the_file_alone() {
+        let path = std::env::temp_dir().join(format!("{}.lsl", Uuid::new_v4()));
+        let source = "default { state_entry() {}";
+        std::fs::write(&path, source).unwrap();
+        let draft = Draft::load(&path).unwrap();
+        assert!(!draft.ready());
+        let mut importer = Importer {
+            drafts: vec![draft],
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let theme = crate::theme::Theme::default();
+        theme.apply(&ctx, 1.);
+        let mut expanded = false;
+        for events in [Vec::new(), vec![egui::Event::Text("}".to_string())]] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(510., 480.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let id = ui.scope_id().with(importer.drafts[0].id);
+                    let end = source.chars().count();
+                    editing::select(ui.ctx(), id, end..end, true);
+                    importer.preview(ui, &theme.palette(), &mut expanded);
+                },
+            );
+            output.textures_delta.clear();
+        }
+        let saved = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(saved, source);
+        assert_eq!(importer.drafts[0].source, format!("{source}}}"));
+        assert!(importer.drafts[0].ready());
+    }
 
     #[test]
     fn lsl_script_import_preserves_name_utf8_and_source() {

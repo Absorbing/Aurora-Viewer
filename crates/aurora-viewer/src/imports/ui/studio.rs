@@ -146,7 +146,7 @@ pub(super) fn show(
     // request, 2026-12-05): the window gives its room back, or takes it
     // (`AURORA_DEMO_IMPORT_PREVIEW=0` hides it for a demo capture, the
     // setting left alone: docs/TESTING.md)
-    let with_preview = prefs.preview_column(imports.demo_started);
+    let with_preview = imports.scripts.focused || prefs.preview_column(imports.demo_started);
     floater.min_size = if with_preview {
         MIN_SIZE
     } else {
@@ -171,12 +171,12 @@ pub(super) fn show(
             ui.data_mut(|d| d.insert_temp(demo_key, true));
             imports.preview_expanded = true;
         }
-        // only a mesh's preview has the button that expands it
+        // Mesh and script previews can expand into the settings column.
         let mesh = imports
             .active
             .and_then(|id| imports.entries.iter().find(|e| e.id == id))
             .is_some_and(|e| matches!(e.source, Some(Source::Mesh(_))));
-        if !(with_preview && mesh && imports.tab != Tab::Permissions && !busy) {
+        if !(with_preview && (imports.scripts.focused || mesh && imports.tab != Tab::Permissions) && !busy) {
             imports.preview_expanded = false;
         }
         imports.window_layer = Some(ui.layer_id());
@@ -193,7 +193,7 @@ pub(super) fn show(
         // never past its limits under a drag (human request, 2026-12-04)
         let queue_w = slid;
         let preview_w = if with_preview {
-            let width = preview_width(ui, full, queue_w);
+            let width = preview_width(ui, full, queue_w, imports.scripts.focused);
             ui.data_mut(|d| d.insert_temp(egui::Id::unique(PREVIEW_SHOWN_WIDTH), width));
             width
         } else {
@@ -220,6 +220,7 @@ pub(super) fn show(
         // so that it can be hidden one day
         let tried = imports
             .active
+            .filter(|_| !imports.scripts.focused)
             .filter(|_| imports.tab != Tab::Permissions && expanded <= 0.0)
             .filter(|id| imports.entries.iter().any(|e| e.id == *id && try_band::offered(e)));
         // the window's own glass under every column (human request,
@@ -275,7 +276,11 @@ pub(super) fn show(
         {
             let ui = &mut settings;
             let height = ui.available_height();
-            if imports.tab == Tab::Permissions {
+            if imports.scripts.focused {
+                crate::ui::scroll_area::ScrollArea::vertical()
+                    .id_salt("script_settings")
+                    .show(ui, |ui| imports.scripts.settings(ui, p, &world.inventory));
+            } else if imports.tab == Tab::Permissions {
                 defaults_page(ui, p, imports, prefs, busy);
             } else {
                 let mut scroll = crate::ui::scroll_area::ScrollArea::vertical()
@@ -335,7 +340,11 @@ pub(super) fn show(
             };
             (footer_margin, (queue_w - margin.sum().x).max(COMPOSITION))
         };
-        if expanded > 0.5 {
+        if imports.scripts.focused {
+            column(ui, "script_upload", footer, footer_margin, |ui| {
+                imports.scripts.footer(ui, p, &world.inventory)
+            });
+        } else if expanded > 0.5 {
             // the price over Options, as wide as the queue
             let (price, options) = footer.split_top_bottom_at_y(footer.bottom() - FOOTER);
             let price_margin = egui::Margin {
@@ -361,11 +370,17 @@ pub(super) fn show(
             ui.ctx()
                 .data_mut(|data| data.insert_temp(egui::Id::unique("import_preview_column"), right));
             column(ui, "import_preview_column", right, egui::Margin::ZERO, |ui| {
-                preview_column::show(ui, p, imports, prefs, prices, actions);
+                if imports.scripts.focused {
+                    egui::Frame::new().inner_margin(12).show(ui, |ui| {
+                        imports.scripts.preview(ui, p, &mut imports.preview_expanded);
+                    });
+                } else {
+                    preview_column::show(ui, p, imports, prefs, prices, actions);
+                }
             });
             // (its width is the settings' room while expanded: no grip)
             if expanded <= 0.0 {
-                preview_edge(ui, p, full, queue_w, preview_w);
+                preview_edge(ui, p, full, queue_w, preview_w, imports.scripts.focused);
             }
         }
         // after the columns: it floats over the settings cards
@@ -373,7 +388,7 @@ pub(super) fn show(
             let band = egui::Rect::from_min_max(egui::pos2(middle.left(), middle.bottom() - try_band::HEIGHT), middle.max);
             try_band::show(ui, p, imports, id, band, actions);
         }
-        if imports.active.is_none() && imports.tab != Tab::Permissions {
+        if !imports.scripts.focused && imports.active.is_none() && imports.tab != Tab::Permissions {
             let beside = egui::Rect::from_min_max(egui::pos2(left.right(), full.top()), egui::pos2(full.right(), left.bottom()));
             empty_message(ui, p, imports, beside);
         }
@@ -1451,8 +1466,16 @@ fn preview_room(ctx: &egui::Context, with_preview: bool) {
 
 /// The preview column's width: the one dragged at its left edge (kept with
 /// the window's layout), narrowed with the window but never folded away.
-fn preview_width(ui: &egui::Ui, full: egui::Rect, queue: f32) -> f32 {
+fn preview_width(ui: &egui::Ui, full: egui::Rect, queue: f32, scripts: bool) -> f32 {
     let most = (full.width() - queue - MIDDLE_LEAST).max(PREVIEW_LEAST);
+    // Code needs more horizontal room than a thumbnail. Keep the script
+    // divider independent so adjusting it leaves mesh previews alone.
+    if scripts {
+        return ui
+            .data_mut(|d| d.get_persisted::<f32>(egui::Id::unique("import_script_width")))
+            .unwrap_or(most)
+            .clamp(PREVIEW_LEAST, most);
+    }
     // demo captures of a narrow preview (docs/TESTING.md)
     let demo = std::env::var("AURORA_DEMO_IMPORT_PREVIEW").ok().and_then(|w| w.parse::<f32>().ok());
     let saved = demo.or_else(|| ui.data_mut(|d| d.get_persisted::<f32>(egui::Id::unique(PREVIEW_WIDTH))));
@@ -1461,8 +1484,8 @@ fn preview_width(ui: &egui::Ui, full: egui::Rect, queue: f32) -> f32 {
 
 /// The grip on the preview's left edge: a drag widens or narrows the
 /// preview, a double-click goes back to its default width.
-fn preview_edge(ui: &mut egui::Ui, p: &Palette, full: egui::Rect, queue: f32, width: f32) {
-    let id = egui::Id::unique(PREVIEW_WIDTH);
+fn preview_edge(ui: &mut egui::Ui, p: &Palette, full: egui::Rect, queue: f32, width: f32, scripts: bool) {
+    let id = egui::Id::unique(if scripts { "import_script_width" } else { PREVIEW_WIDTH });
     let most = (full.width() - queue - MIDDLE_LEAST).max(PREVIEW_LEAST);
     let x = full.right() - width;
     let edge = egui::Rect::from_center_size(egui::pos2(x, full.center().y), Vec2::new(HANDLE, full.height()));
@@ -1749,7 +1772,13 @@ fn queue(ui: &mut egui::Ui, p: &Palette, imports: &mut Imports, prices: &Prices,
         // the type strip as the top row takes Add files' place: its top on
         // the first card's top, its labels on the card title's line and the
         // preview's tools' (human choice, round 14 grid test)
-        category_switch(ui, p, imports, if add { CATEGORY_STRIP } else { ADD_ROW });
+        if !imports.scripts.focused {
+            category_switch(ui, p, imports, if add { CATEGORY_STRIP } else { ADD_ROW });
+        }
+    }
+    imports.scripts.rows(ui, p, rail);
+    if imports.scripts.focused {
+        return;
     }
     imports.reconcile_active();
     let groups = groups(imports);

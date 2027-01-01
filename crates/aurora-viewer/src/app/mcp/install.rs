@@ -35,7 +35,7 @@ struct Package {
     item: Option<Uuid>,
     mesh: Option<Spec>,
     object: Option<Uuid>,
-    position: [f32; 3],
+    position: objects::Placement,
     rotation: Option<[f32; 4]>,
     scale: Option<[f32; 3]>,
     #[serde(default)]
@@ -86,6 +86,7 @@ enum Task {
 }
 
 pub(super) struct Run {
+    checkpoint: Option<(super::recovery::Save, Action)>,
     pub session: Uuid,
     pub region: Option<(u32, u32)>,
     pub report: Report,
@@ -117,7 +118,7 @@ impl Plan {
                 || p.item.is_some_and(|id| id.is_nil())
                 || p.object.is_some_and(|id| id.is_nil() || !roots.insert(id))
                 || p.mesh.as_ref().is_some_and(|s| !s.is_mesh())
-                || !Vec3::from_array(p.position).is_finite()
+                || matches!(p.position,objects::Placement::Region(pos) if !Vec3::from_array(pos).is_finite())
                 || p.rotation
                     .is_some_and(|r| !(1e-10..f32::MAX).contains(&Quat::from_array(r).length_squared()))
                 || p.scale.is_some_and(|s| s.iter().any(|n| !n.is_finite() || *n <= 0.0))
@@ -154,7 +155,7 @@ impl Plan {
         self.validate()?;
         // Reject obvious defects across the entire plan before the first paid action.
         for p in &self.packages {
-            objects::point(app, p.position)?;
+            p.position.resolve(app)?;
             if p.scale
                 .is_some_and(|v| app.world.prim_limits().clamp3(Vec3::from_array(v)) != Vec3::from_array(v))
             {
@@ -185,7 +186,17 @@ impl Plan {
         }
         let mut queue = VecDeque::new();
         let mut report = Report::new(self.name, app.demo);
-        report.rez_path = Some(self.rez_path);
+        report.rez_path = Some(
+            if self
+                .packages
+                .iter()
+                .any(|p| matches!(p.position, objects::Placement::Forward { .. }))
+            {
+                objects::RezPath::Vertical
+            } else {
+                self.rez_path
+            },
+        );
         report.tolerance_mm = Some(self.tolerance_mm);
         for (i, p) in self.packages.into_iter().enumerate() {
             let mut add = |task| queue.push_back((i, task));
@@ -220,7 +231,7 @@ impl Plan {
                 object: p.object,
                 item: p.item,
                 items,
-                position: p.position,
+                position: p.position.resolve(app)?.to_array(),
                 rotation: p.rotation,
                 scale: p.scale,
                 ..Default::default()
@@ -228,6 +239,7 @@ impl Plan {
         }
         queue.push_back((report.packages.len() - 1, Task::Final));
         Ok(Run {
+            checkpoint: None,
             session,
             region: app.world.main_origin(),
             report,
@@ -253,6 +265,12 @@ impl Run {
         if self.region != app.world.main_origin() || !app.mcp_ready() {
             return Err("world_changed_or_restricted".into());
         }
+        if let Some((save, _)) = &self.checkpoint {
+            if !save.ready()? {
+                return Ok(None);
+            }
+            return Ok(self.checkpoint.take().map(|(_, action)| action));
+        }
         if Instant::now() < self.until {
             return Ok(None);
         }
@@ -270,7 +288,7 @@ impl Run {
             },
             Task::Rez => Action::Rez {
                 item: item()?,
-                position: row.position,
+                position: objects::Placement::Region(row.position),
                 rez_path: self.report.rez_path.unwrap_or_default(),
             },
             Task::Confirm => Action::ConfirmRez {
@@ -350,7 +368,19 @@ impl Run {
             },
         };
         self.report.phase = action.label().into();
-        Ok(Some(action))
+        if app.demo {
+            return Ok(Some(action));
+        }
+        let save = super::recovery::Save::start(
+            app,
+            self.report.job,
+            serde_json::json!({
+                "kind":"install","phase":self.report.phase,"status":"pending_check_world","index":i,
+                "packages":self.report.packages,"remaining_limit":self.cap,"tolerance_mm":self.report.tolerance_mm
+            }),
+        )?;
+        self.checkpoint = Some((save, action));
+        Ok(None)
     }
 
     pub fn accept(&mut self, method: &str, result: &Value) -> Result<bool, String> {
@@ -417,7 +447,8 @@ impl Run {
                 r.sorted = result["count"].as_u64().unwrap_or(0) as usize;
                 self.report.folder = result["name"].as_str().map(str::to_string);
             }
-            "apply" => r.faces += 1,
+            "apply" if result["verified"] == true => r.faces += 1,
+            "apply" => return Err("material_unverified".into()),
             "verify" if self.queue.is_empty() => {
                 let poses = result["objects"].as_array().ok_or("missing_final_check")?;
                 if poses.len() != self.report.packages.len() {

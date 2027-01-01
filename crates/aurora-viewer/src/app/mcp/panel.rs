@@ -527,6 +527,10 @@ fn session(ui: &mut Ui, p: &Palette, s: &mut Panel) {
         caption(ui, p, tr!("mcp-summary"));
         caption(ui, p, tr!("mcp-act-notice"));
     }
+    ui.checkbox(&mut s.hud_access, tr!("mcp-hud-access"));
+    if s.hud_access {
+        caption(ui, p, tr!("mcp-hud-notice"));
+    }
     if s.journal.has_keys() {
         if online {
             if ui.button(tr!("mcp-pause")).clicked() {

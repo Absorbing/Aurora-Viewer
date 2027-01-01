@@ -4,13 +4,17 @@ mod activity;
 mod capture;
 mod creator;
 mod folder;
+mod hud;
 mod install;
 mod interact;
 mod interactive;
 mod journal;
+mod materials;
 mod objects;
 mod operations;
 mod panel;
+mod recovery;
+mod replace;
 mod reports;
 mod scripts;
 mod uploads;
@@ -36,6 +40,17 @@ enum Surface {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
     Connect,
+    Recovery {
+        job: Option<Uuid>,
+    },
+    HudScreenshot,
+    HudClick {
+        x: f32,
+        y: f32,
+        expected: Option<Uuid>,
+        #[serde(default)]
+        dry_run: bool,
+    },
     Status {
         directory: Option<String>,
         offset: Option<u32>,
@@ -80,7 +95,6 @@ enum Action {
     Cancel {
         job: Uuid,
     },
-    #[serde(skip)]
     ConfirmRez {
         object: Uuid,
         item: Uuid,
@@ -182,6 +196,21 @@ enum Action {
     Inspect {
         object: Uuid,
     },
+    VerifyMaterial {
+        object: Uuid,
+        item: Uuid,
+        face: u8,
+        kind: Surface,
+    },
+    ReplaceMesh {
+        object: Uuid,
+        replacement: Uuid,
+        face_mapping: Option<Vec<u8>>,
+        dry_run: Option<bool>,
+        tolerance_mm: Option<operations::Tolerance>,
+        preserve_appearance: Option<bool>,
+        preserve_contents: Option<bool>,
+    },
     Apply {
         object: Uuid,
         item: Uuid,
@@ -190,7 +219,7 @@ enum Action {
     },
     Rez {
         item: Uuid,
-        position: [f32; 3],
+        position: objects::Placement,
         #[serde(default)]
         rez_path: objects::RezPath,
     },
@@ -231,6 +260,9 @@ impl Action {
     fn label(&self) -> &'static str {
         match self {
             Self::Connect => "connect",
+            Self::Recovery { .. } => "recovery",
+            Self::HudScreenshot => "hud_screenshot",
+            Self::HudClick { .. } => "hud_click",
             Self::Status { .. } => "status",
             Self::Folders { .. } => "folders",
             Self::Organize { .. } => "organize",
@@ -268,6 +300,8 @@ impl Action {
             Self::Upload { .. } => "upload",
             Self::Inspect { .. } => "inspect",
             Self::Apply { .. } => "apply",
+            Self::VerifyMaterial { .. } => "verify_material",
+            Self::ReplaceMesh { .. } => "replace_mesh",
             Self::Rez { .. } => "rez",
             Self::Transform { .. } => "transform",
             Self::Link { .. } => "link",
@@ -292,6 +326,7 @@ pub(super) struct Panel {
     fps_target: u32,
     journal: journal::Journal,
     pause: bool,
+    hud_access: bool,
     pairing: Option<(Uuid, Instant)>,
     job: Option<Box<Job>>,
     queries: Vec<NetCommand>,
@@ -323,6 +358,7 @@ impl Default for Panel {
             fps_target: 30,
             journal: Default::default(),
             pause: false,
+            hud_access: false,
             pairing: None,
             job: None,
             queries: Vec::new(),
@@ -362,6 +398,8 @@ enum Work {
     Search(Box<scripts::Search>),
     Object(Box<objects::Edit>),
     Capture(capture::Photo),
+    Hud(hud::Photo),
+    Recovery(recovery::Query, Option<Uuid>),
     Burst(Box<capture::Burst>),
 }
 
@@ -388,6 +426,7 @@ fn code(session: Uuid) -> String {
 impl Panel {
     fn stop(&mut self) {
         self.journal.disconnect();
+        self.hud_access = false;
         self.server = None;
         self.clients.clear();
         self.pairing = None;
@@ -517,6 +556,8 @@ impl App {
                 Work::Script(script) => script.poll(self),
                 Work::Search(search) => search.poll(self),
                 Work::Capture(photo) => photo.poll(self),
+                Work::Hud(photo) => photo.poll(self),
+                Work::Recovery(query, id) => query.poll(self, *id),
                 Work::Burst(burst) => burst.poll(self),
             }
             .unwrap_or_else(|reason| Step::Finish(error(&reason)))
@@ -618,7 +659,7 @@ impl App {
                     "ok":true, "demo":self.demo, "ready":ready, "busy":busy,"job":self.mcp.run.as_ref().map(|r|r.report.job),
                     "active_build":self.mcp.live.get(&session).filter(|_|ready && !self.world.rlva.has("showinv")).map(reports::Report::brief),
                     "limit":self.mcp.limit, "remaining":self.mcp.remaining, "uploads":!folder.is_empty(),
-                    "remembered":self.mcp.journal.trusted(session),"background_fps_target":self.mcp.fps_target,
+                    "remembered":self.mcp.journal.trusted(session),"background_fps_target":self.mcp.fps_target,"hud_access":self.mcp.hud_access,
                     "import_folder":(!folder.is_empty()).then_some(folder),
                     "position":ready.then(|| self.world.agent.position.to_array())
                 }),
@@ -673,6 +714,7 @@ impl App {
             | Action::RemoveScript { .. }
             | Action::Link { .. }
             | Action::Transform { .. }
+            | Action::ReplaceMesh { .. }
             | Action::Apply { .. }
             | Action::Touch { .. }
             | Action::Sit { .. }
@@ -761,6 +803,8 @@ impl App {
                 start_ms,
                 view,
             } => Work::Burst(Box::new(capture::Burst::new(self, count, interval_ms, start_ms, view))),
+            Action::HudScreenshot => Work::Hud(hud::Photo::default()),
+            Action::Recovery { job } => Work::Recovery(Default::default(), job),
             Action::Screenshot {
                 eye,
                 target,

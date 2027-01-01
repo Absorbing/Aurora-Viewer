@@ -21,7 +21,7 @@ use uuid::Uuid;
 /// during plan deserialization, before any upload or inventory edit.
 #[derive(Clone, Copy, Debug, Deserialize, serde::Serialize)]
 #[serde(try_from = "u16")]
-pub(super) struct Tolerance(u16);
+pub(super) struct Tolerance(pub(super) u16);
 
 impl Default for Tolerance {
     fn default() -> Self {
@@ -332,6 +332,9 @@ impl Sort {
 
 impl App {
     pub(in crate::app) fn mcp_observe_roots(&mut self, sent: Instant, updates: &[aurora_net::objects::ObjectUpdate]) {
+        if let Some(Work::Object(edit)) = self.mcp.job.as_mut().map(|j| &mut j.work) {
+            edit.check.read.observe(sent, updates);
+        }
         if let Some(Work::Verify(v)) = self.mcp.job.as_mut().map(|j| &mut j.work)
             && let Some((since, pending)) = &mut v.refresh
             && sent >= *since
@@ -343,6 +346,12 @@ impl App {
     }
 
     pub(in crate::app) fn mcp_cost_reply(&mut self, tag: u64, result: &Result<Llsd, String>) {
+        if let Some(Work::Object(edit)) = self.mcp.job.as_mut().map(|j| &mut j.work) {
+            edit.check.read.reply(
+                tag,
+                result.as_ref().is_ok_and(|body| !matches!(&body["success"], Llsd::Boolean(false))),
+            );
+        }
         if let Some(Work::Verify(v)) = self.mcp.job.as_mut().map(|j| &mut j.work)
             && v.tag == Some(tag)
         {

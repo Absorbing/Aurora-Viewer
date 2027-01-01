@@ -961,6 +961,7 @@ struct Estimate {
 }
 
 pub struct Imports {
+    pub(crate) scripts: crate::app::script_import::Importer,
     pub open: bool,
     pub launcher_open: bool,
     pub tab: ui::Tab,
@@ -1119,6 +1120,7 @@ impl Default for Imports {
             message_quote: None,
             confirm: false,
             shown_last_frame: false,
+            scripts: Default::default(),
             pending_files: None,
             pending_picker: None,
             pending_file_choice: None,
@@ -1965,6 +1967,16 @@ impl Imports {
                     self.pending_files = None;
                     self.pending_picker = None;
                     let loaded_choice = self.pending_file_choice.take();
+                    if loaded_choice == Some(Choice::Bulk) {
+                        entries.retain(|entry| {
+                            if crate::app::script_import::is_lsl(&entry.path) {
+                                self.scripts.stage(ctx, entry.path.clone());
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
                     let batch_folder = Self::batch_folder(world, self.load_preferences.batch_folder);
                     for entry in &mut entries {
                         if entry.source.is_none() {

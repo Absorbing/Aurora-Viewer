@@ -100,7 +100,7 @@ fn serve(mut socket: TcpStream, tx: mpsc::SyncSender<Call>, ctx: egui::Context, 
         && wait_until_free_ms.is_none_or(|ms| ms <= 60_000)
     {
         let (reply, rx) = mpsc::channel();
-        let screenshot = if matches!(action, Action::Screenshot { .. } | Action::Burst { .. }) {
+        let screenshot = if matches!(action, Action::Screenshot { .. } | Action::Burst { .. } | Action::HudScreenshot) {
             None
         } else {
             screenshot

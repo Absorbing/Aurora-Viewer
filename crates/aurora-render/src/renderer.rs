@@ -17107,7 +17107,7 @@ impl Backend {
             // login place's picture is taken as the viewer closes, hidden
             // or not (not with DLSS frame generation on, whose presents
             // pass the gate by)
-            let read = matches!(wanted, Some(Capture::Scene | Capture::Full)) && !self.fg_on();
+            let read = matches!(wanted, Some(Capture::Scene | Capture::Huds | Capture::Full)) && !self.fg_on();
             self.present_gate
                 .take_kept(read, || {
                     self.lost.wait(&self.device);
@@ -24939,6 +24939,11 @@ impl Backend {
         // stands between none of the frame's passes)
         if let Some(rt) = &mut self.rt {
             rt.read_timers(&mut encoder);
+        }
+        // Only the world and worn HUDs. Keep conversations and other windows private.
+        if wanted == Some(Capture::Huds) {
+            let source = self.ui_blur.as_ref().map_or(surface_tex.texture(), |blur| &blur.source);
+            capture = self.encode_capture(&mut encoder, source, false);
         }
         // ---- egui: the rest of the interface, over the HUD attachments
         if let Some(ui) = &mut ui {

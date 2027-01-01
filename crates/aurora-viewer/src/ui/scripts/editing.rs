@@ -436,7 +436,7 @@ pub(super) fn position(source: &str, at: usize) -> (usize, usize) {
     )
 }
 
-pub(super) fn line_cursor(source: &str, line: usize, column: usize) -> usize {
+pub(crate) fn line_cursor(source: &str, line: usize, column: usize) -> usize {
     let mut at = 0;
     for (n, text) in source.split('\n').enumerate() {
         if n == line {
@@ -447,7 +447,7 @@ pub(super) fn line_cursor(source: &str, line: usize, column: usize) -> usize {
     source.chars().count()
 }
 
-pub(super) fn error_location(error: &str) -> Option<(usize, usize)> {
+pub(crate) fn error_location(error: &str) -> Option<(usize, usize)> {
     let text = error.trim().strip_prefix('(')?.split_once(')')?.0;
     let (line, column) = text.split_once(',')?;
     Some((line.trim().parse().ok()?, column.trim().parse().ok()?))

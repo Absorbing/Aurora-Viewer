@@ -97,7 +97,7 @@ enum Update {
 #[derive(Default)]
 pub(super) struct Archive {
     pub rows: VecDeque<Report>,
-    root: Option<PathBuf>,
+    pub(super) root: Option<PathBuf>,
     pending: Vec<Receiver<Update>>,
 }
 fn load(root: &Path) -> Vec<Report> {
@@ -220,6 +220,15 @@ impl App {
             report.land_impact
         );
         let complete = report.status == "complete";
+        if !self.demo {
+            let _ = super::recovery::Save::start(
+                self,
+                report.job,
+                serde_json::json!({
+                    "kind":"install","phase":report.phase,"status":report.status,"packages":report.packages,"error":report.error
+                }),
+            );
+        }
         self.mcp_store(report);
         if self.demo
             && self.mcp.server.is_none()

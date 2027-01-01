@@ -41,7 +41,7 @@ mod view;
 pub use focus::editor_focused;
 pub(crate) use graphemes::align as align_to_character;
 pub(crate) use indent::{edit_scoped as edit_code, read_only as show_code};
-pub(crate) use syntax::highlight as highlight_lsl;
+pub(crate) use syntax::{Highlighter as ImportHighlighter, highlight as highlight_lsl};
 
 pub enum Action {
     Debug,
@@ -320,7 +320,64 @@ struct PendingInclude {
     reply: std::sync::mpsc::Sender<Result<preprocessor::Include, String>>,
 }
 
+pub(crate) struct ImportProcessor(preprocessor::Job);
+pub(crate) struct ImportOutput(preprocessor::Output);
+impl ImportOutput {
+    pub fn source(&self) -> &str {
+        &self.0.uploaded
+    }
+    pub fn mono(&self) -> Option<bool> {
+        self.0.mono
+    }
+    pub fn warnings(&self) -> &[String] {
+        &self.0.warnings
+    }
+    pub fn diagnostic(&self, raw: &str) -> String {
+        preprocessor::map_error(raw, &self.0.origins).0
+    }
+}
 impl Editors {
+    pub(crate) fn prepare_import(&self, source: String, name: String, settings: settings::ScriptSettings) -> ImportProcessor {
+        let env = preprocessor::Environment {
+            agent: self.agent,
+            agent_name: self.agent_name.clone(),
+        };
+        ImportProcessor(preprocessor::start(source, name, settings, env))
+    }
+    pub(crate) fn poll_import(&mut self, id: Uuid, job: &ImportProcessor) -> (Vec<Action>, Option<Result<ImportOutput, String>>) {
+        let owner = ScriptTarget {
+            item: id,
+            object: Uuid::nil(),
+        };
+        let actions = job
+            .0
+            .includes
+            .try_iter()
+            .map(|request| {
+                self.includes.insert(
+                    request.id,
+                    PendingInclude {
+                        owner,
+                        asset: Uuid::nil(),
+                        reply: request.reply,
+                    },
+                );
+                Action::Include {
+                    request: request.id,
+                    name: request.name,
+                }
+            })
+            .collect();
+        let result = match job.0.done.try_recv() {
+            Ok(result) => Some(result.map(ImportOutput)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(_) => Some(Err(aurora_i18n::tr!("script-preproc-cancelled").into())),
+        };
+        if result.is_some() {
+            self.includes.retain(|_, v| v.owner != owner);
+        }
+        (actions, result)
+    }
     pub fn show_debug(&mut self, ctx: &egui::Context, p: &Palette, messages: &mut crate::world::script_debug::Messages) {
         self.debug.show(ctx, p, messages);
     }

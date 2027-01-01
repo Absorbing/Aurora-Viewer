@@ -220,6 +220,59 @@ class Protocol(unittest.TestCase):
                 mcp.call("aurora_" + name, args)
                 ex.assert_called_once_with(dict(type=name, **args))
 
+    def test_forward_hud_and_material_calls(self):
+        with patch.object(mcp, "exchange", return_value={"ok": True}) as ex:
+            mcp.call("aurora_rez", {"item": "id"})
+            ex.assert_called_with({"type": "rez", "item": "id", "position": {"forward_m": 3}})
+            mcp.call("aurora_hud_click", {"x": 0.25, "y": 0.75, "dry_run": True, "screenshot": False})
+            ex.assert_called_with({"type": "hud_click", "x": 0.25, "y": 0.75, "dry_run": True, "screenshot": False})
+            face = dict(object="prim", item="texture", kind="texture", face=3)
+            mcp.call("aurora_verify_material", face)
+            ex.assert_called_with(dict(type="verify_material", **face))
+            ex.reset_mock()
+            for x in (True, -1, 1, float("nan"), 200):
+                with self.assertRaises(ValueError):
+                    mcp.call("aurora_hud_click", {"x": x, "y": 0.75})
+            ex.assert_not_called()
+
+    def test_hud_picture_failure_never_retries_touch(self):
+        with patch.object(mcp, "exchange", side_effect=[dict(ok=True, submitted=True), dict(ok=False, error="busy")]) as ex:
+            out = mcp.call("aurora_hud_click", dict(x=0.5, y=0.2, expected="hud"))
+            self.assertFalse(out["isError"])
+            self.assertEqual(json.loads(out["content"][0]["text"])["screenshot_error"], "busy")
+            self.assertEqual([c.args[0]["type"] for c in ex.call_args_list], ["hud_click", "hud_screenshot"])
+
+    def test_replace_rejects_ambiguous_faces_and_sources_before_rez(self):
+        with patch.object(mcp, "exchange") as ex:
+            for bad in ({"face_mapping": [0, 0]}, {"face_mapping": [-1]}, {"face_mapping": [True]},
+                        {"replacement": "other"}, {"dry_run": 0}, {"tolerance_mm": 0}):
+                with self.assertRaises(ValueError):
+                    mcp.call("aurora_replace_mesh", dict(object="old", item="id", **bad))
+            ex.assert_not_called()
+
+    def test_dry_run_stages_nothing_and_unconfirmed_rez_never_swaps(self):
+        target = dict(ok=True, mesh=True, root="root", space="region")
+        args = dict(object="child", item="asset")
+        with patch.object(mcp, "exchange", return_value=target) as ex:
+            result = mcp.call("aurora_replace_mesh", args)
+            self.assertFalse(json.loads(result["content"][0]["text"])["preflight_complete"])
+            ex.assert_called_once()
+        with patch.object(mcp, "exchange", side_effect=[target, dict(ok=True, object="candidate"),
+                                                       dict(ok=False, error="unconfirmed")]) as ex:
+            result = mcp.call("aurora_replace_mesh", dict(args, dry_run=False))
+            self.assertTrue(result["isError"])
+            self.assertEqual(json.loads(result["content"][0]["text"])["staged_object"], "candidate")
+            self.assertEqual([c.args[0]["type"] for c in ex.call_args_list], ["inspect", "rez", "confirm_rez"])
+
+    def test_approved_inventory_replacement_verifies_then_swaps_once(self):
+        replies = [dict(ok=True, mesh=True, root="root", space="region"), dict(ok=True, object="candidate"),
+                   dict(ok=True), dict(ok=True, job="j")]
+        with patch.object(mcp, "exchange", side_effect=replies) as ex:
+            mcp.call("aurora_replace_mesh", dict(object="child", item="item", dry_run=False, face_mapping=[1, 0]))
+            ex.assert_called_with(dict(type="replace_mesh", object="child", replacement="candidate",
+                                       dry_run=False, face_mapping=[1, 0]))
+            self.assertEqual(ex.call_count, 4)
+
     def test_precise_placement_paths_and_limits(self):
         plan = dict(name="Display", packages=[dict(name="Board", item="id", position=[10, 20, 30])],
                     rez_path="vertical", tolerance_mm=5)

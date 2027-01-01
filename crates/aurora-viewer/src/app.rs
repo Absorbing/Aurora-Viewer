@@ -381,7 +381,7 @@ mod rlva_location_tests;
 mod rlva_selftest;
 mod safe_graphics;
 mod script_clicks;
-mod script_import;
+pub(crate) mod script_import;
 mod script_recovery;
 mod scripts;
 mod second_camera;
@@ -1682,7 +1682,6 @@ pub struct App {
     script_editors: ui::scripts::Editors,
     /// The scripts an earlier session left unsaved (app/script_recovery.rs).
     script_recovery: script_recovery::Recovery,
-    script_import: script_import::Importer,
     demo_script_sources: std::collections::HashMap<aurora_net::scripts::ScriptTarget, String>,
     demo_script_experiences: std::collections::HashMap<aurora_net::scripts::ScriptTarget, uuid::Uuid>,
     inventory_images: inventory_thumbnail::ImageJobs,
@@ -3188,7 +3187,6 @@ impl App {
             demo_documents: Default::default(),
             script_editors: Default::default(),
             script_recovery: Default::default(),
-            script_import: Default::default(),
             demo_script_sources: Default::default(),
             demo_script_experiences: Default::default(),
             inventory_images: Default::default(),
@@ -4724,7 +4722,7 @@ impl App {
         self.mcp_finish_run(Some("logout".into()));
         self.mcp = Default::default();
         self.particle_inject = Default::default();
-        self.script_import = Default::default();
+        self.imports.scripts = Default::default();
         self.portal_drop = None;
         self.portal_journey = None;
         // its teleport belongs to the session that held it
@@ -17270,6 +17268,18 @@ impl App {
         // the Director's recording: the view of this frame, when one of the
         // film's is due
         self.director_record_frame(&mut gfx.renderer);
+        let hud_photo = self.mcp_wants_hud()
+            && gfx.renderer.can_capture()
+            && !gfx.renderer.capture_request
+            && !gfx.renderer.capture_scene
+            && gfx.renderer.captured.is_none()
+            && gfx.renderer.snapshot_request.is_none()
+            && gfx.renderer.film_request.is_none()
+            && !self.report_abuse.capture_pending
+            && !self.scene_capture_pending
+            && self.inventory_images.capturing.is_none()
+            && !self.inventory_images.auto_capture_pending;
+        gfx.renderer.capture_huds = hud_photo;
         self.frame_profile.lap(Lap::Actions);
         // ---- render: the frame is closed and leaves as a packet for the
         // render thread (aurora-render, main_thread.rs), which draws it
@@ -18115,6 +18125,10 @@ impl App {
         // {
         //     self.bug_report.captured(w, h, pixels);
         // }
+        gfx.renderer.capture_huds = false;
+        if hud_photo && let Some(frame) = gfx.renderer.captured.take() {
+            self.mcp_hud_frame(frame);
+        }
         self.director_recorded(&mut gfx.renderer);
         self.report_abuse_captured(&mut gfx.renderer);
         if self.inventory_images.capturing.is_some()
@@ -25080,7 +25094,6 @@ impl App {
                 self.show_task_notecards(&ctx, &p);
                 self.show_scripts(&ctx, &p);
                 self.show_script_recovery(&ctx, &p);
-                self.show_script_import(&ctx, &p);
                 for action in ui::inventory::task_drop::confirm(&ctx, &p, &mut self.task_transfer) {
                     self.apply_inventory_action(action);
                 }

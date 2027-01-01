@@ -1272,6 +1272,7 @@ impl Imports {
                         Choice::Mesh => &["dae", "gltf", "glb"],
                         Choice::Bulk => &[
                             "tga", "bmp", "jpg", "jpeg", "png", "j2c", "j2k", "jp2", "wav", "mp3", "bvh", "anim", "dae", "gltf", "glb",
+                            "lsl",
                         ],
                         Choice::Local => &["tga", "bmp", "jpg", "jpeg", "png", "j2c", "j2k", "jp2", "dae", "gltf", "glb"],
                     };

@@ -118,6 +118,10 @@ struct Script {
 #[derive(Debug)]
 pub struct Job {
     pub stage: Stage,
+    /// An MCP transaction uses the same read, rollback and link-order
+    /// checks. Hold before touching any scripts until appearance is verified.
+    pub(crate) mcp_tolerance: Option<f32>,
+    pub(crate) approved: bool,
     pub number: usize,
     pub target: Uuid,
     pub source: Uuid,
@@ -237,6 +241,8 @@ impl Job {
         let now = Instant::now();
         Ok(Self {
             stage: Stage::Read,
+            mcp_tolerance: None,
+            approved: false,
             number: draft.number,
             target: draft.target,
             source: replacement.id,
@@ -459,7 +465,35 @@ impl Job {
         }
     }
 
+    pub(crate) fn stop_agent(&mut self) {
+        if self.mcp_tolerance.is_some() && !self.stage.terminal() && !self.recovering {
+            self.fail("MCP".into(), Instant::now());
+        }
+    }
+    pub(crate) fn inventory_counts(&self) -> (usize, usize) {
+        (self.items.len(), self.scripts.len())
+    }
+    fn placed(&self, world: &World) -> bool {
+        let Some(tolerance) = self.mcp_tolerance else {
+            return self.planned.matches(world);
+        };
+        let Some(i) = world.objects.index_of_uuid(&self.planned.id) else {
+            return false;
+        };
+        let Some((pos, rot)) = super::region_transform(world, i) else {
+            return false;
+        };
+        pos.distance(self.planned.position) <= tolerance
+            && rot.dot(self.planned.rotation).abs() > 0.99999
+            && world.objects.get(i).is_some_and(|o| o.scale.abs_diff_eq(self.planned.size, 0.002))
+    }
     pub fn tick(&mut self, tool: &mut BuildTool, world: &mut World, now: Instant) {
+        if self.mcp_tolerance.is_some() && self.stage == Stage::ReadScripts && !self.approved {
+            if now.saturating_duration_since(self.entered) > Duration::from_secs(45) {
+                self.stop_agent();
+            }
+            return;
+        }
         if let Some((_, error)) = self.inventory_error.take() {
             self.fail(error, now);
             return;
@@ -865,7 +899,7 @@ impl Job {
                 let matches = if self.recovering {
                     self.all().all(|p| p.matches(world))
                 } else {
-                    self.planned.matches(world)
+                    self.placed(world)
                 };
                 Ok(matches.then_some(if self.recovering { Stage::RecoverLink } else { Stage::Link }))
             }
@@ -919,7 +953,7 @@ impl Job {
                     || !(if self.recovering {
                         self.replacement.matches(world)
                     } else {
-                        self.planned.matches(world)
+                        self.placed(world)
                     })
                 {
                     return Err(aurora_i18n::tr!("replace-transform-failed").into());
@@ -1068,6 +1102,10 @@ impl Job {
                     handle,
                     local_ids: self.all().map(|p| p.key.local_id).collect(),
                 });
+                if self.mcp_tolerance.is_some() {
+                    tool.costs_stale();
+                    return Ok(Some(Stage::Done));
+                }
                 let idx = world.objects.index_of_uuid(&self.source);
                 let settings = crate::build::BuildSettings {
                     edit_linked: true,

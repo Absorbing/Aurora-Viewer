@@ -311,12 +311,16 @@ simulator's physics.
 
 ## Creator tools
 
-- **LSL scripts** in Build > Import lets you pick up to 16 local files.
-  Preview the source and edit each name and description. Choose a destination,
-  permissions, compiler and whether to open the saved scripts. For a direct
-  import, drop a UTF-8 `.lsl` file on the viewer window. It creates a new
-  item in Scripts named after the file without its extension. A matching
-  name never replaces an existing item. Neither path runs the script.
+- **LSL scripts** in Build > Import and UTF-8 `.lsl` files dropped onto the
+  viewer open the Scripts queue in Import. Add up to 16 files, including
+  scripts from mixed file or folder selections. Select a file to edit its
+  complete source, name and description. Expand the code pane or select
+  an issue to jump to it. Local diagnostics check structure and known
+  function signatures. Choose a folder, permissions, compilation target,
+  optional preprocessing and whether to open the saved scripts. Upload
+  creates new inventory scripts, defaulting to Scripts and each filename
+  without its extension. It leaves existing items and local files alone.
+  Compiler results appear per file. Saved scripts do not run in inventory.
 - **MCP control** under World lets a paired local client build while you
   continue using the viewer. Set an upload folder and a shared session
   budget, check the pairing code and stop access from the same window.
@@ -342,7 +346,10 @@ simulator's physics.
   call, including midday lighting and temporary level of detail, or skip
   the image. Capture timed bursts and check the actual frame times,
   particle count, frame rate, focus and detail. The companion manages
-  the temporary PNG files.
+  the temporary PNG files. Enable HUD access in Session for explicit
+  HUD photos and surface touches until MCP stops. The agent can stage
+  linked mesh replacements, verify textures and PBR material assets, place
+  objects relative to your heading, and read local recovery checkpoints.
   See the [local MCP setup and tool reference](../scripts/AURORA_MCP.md).
 
 - **LiveMesh**: see your Blender or Maya mesh in the viewer while you edit it, with

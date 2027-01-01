@@ -111,6 +111,8 @@ impl Entry {
             | Dialogs { object, .. }
             | DialogReply { object, .. }
             | Contents { object, .. }
+            | ReplaceMesh { object, .. }
+            | VerifyMaterial { object, .. }
             | Apply { object, .. }
             | Script { object, .. }
             | Transform { object, .. }
@@ -126,6 +128,7 @@ impl Entry {
             row.details.push(id.to_string());
         }
         row.targets = match action {
+            ReplaceMesh { object, replacement, .. } => vec![*object, *replacement],
             Link { objects } => objects.clone(),
             Verify { targets, .. } => targets.iter().map(|t| t.object).collect(),
             _ => row.object.into_iter().collect(),
@@ -185,9 +188,19 @@ impl Entry {
             Install { plan } => row.subject.clone_from(&plan.name),
             Rez { item: id, position, .. } => {
                 row.subject = item(app, id);
-                row.info.push(xyz(*position))
+                if let Ok(point) = position.resolve(app) {
+                    row.info.push(xyz(point.to_array()))
+                }
             }
-            Apply { item: id, face, .. } => {
+            ReplaceMesh { replacement, dry_run, .. } => {
+                row.info.push(subject(app, *replacement));
+                row.details.push(replacement.to_string());
+                if dry_run.unwrap_or(true) {
+                    row.info.push(tr!("mcp-swap-preview").to_owned());
+                }
+            }
+            HudClick { x, y, .. } => row.subject = format!("HUD {:.1}% × {:.1}%", x * 100., y * 100.),
+            VerifyMaterial { item: id, face, .. } | Apply { item: id, face, .. } => {
                 row.info.push(item(app, id));
                 row.info.push(number(tr!("mcp-act-face"), face))
             }

@@ -40,6 +40,7 @@ use std::time::{Duration, Instant};
 pub(crate) enum Capture {
     /// The 3D view, before the interface is drawn over it.
     Scene,
+    Huds,
     /// The whole frame.
     Full,
     /// The whole frame, drawn offscreen at the photo's size.

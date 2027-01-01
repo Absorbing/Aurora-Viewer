@@ -37,7 +37,50 @@ fn mcp_vertical_rez_never_consults_the_camera() {
     assert_eq!(RezPath::default().origin(target, || Vec3::X), Vec3::X);
 }
 
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum Placement {
+    Region([f32; 3]),
+    Forward {
+        forward_m: f32,
+        #[serde(default)]
+        right_m: f32,
+        #[serde(default)]
+        up_m: f32,
+    },
+}
+impl Placement {
+    fn at(self, origin: Vec3, heading: Vec3) -> Result<Vec3, String> {
+        match self {
+            Self::Region(point) => Ok(Vec3::from_array(point)),
+            Self::Forward { forward_m, right_m, up_m } => {
+                if !(0.5..=64.).contains(&forward_m) || !(-64.0..=64.).contains(&right_m) || !(-64.0..=64.).contains(&up_m) {
+                    return Err("invalid_forward_offset".into());
+                }
+                let forward = Vec3::new(heading.x, heading.y, 0.).try_normalize().ok_or("unknown_heading")?;
+                Ok(origin + forward * forward_m + forward.cross(Vec3::Z) * right_m + Vec3::Z * up_m)
+            }
+        }
+    }
+    pub fn resolve(self, app: &App) -> Result<Vec3, String> {
+        point(app, self.at(app.world.agent.position, app.world.agent.forward())?.to_array())
+    }
+}
+#[test]
+fn forward_uses_avatar_heading_and_local_right() {
+    let p = Placement::Forward {
+        forward_m: 4.,
+        right_m: 2.,
+        up_m: 1.,
+    };
+    assert_eq!(p.at(Vec3::ZERO, Vec3::new(0., 1., 1.)).unwrap(), Vec3::new(2., 4., 1.));
+    assert!(p.at(Vec3::ZERO, Vec3::Z).is_err());
+}
+
 pub(super) struct Edit {
+    pub check: super::materials::Check,
+    swap: super::replace::Swap,
+    rez_target: Option<Vec3>,
     action: Action,
     tool: Option<Box<BuildTool>>,
     linked: bool,
@@ -98,7 +141,7 @@ pub(super) fn point(app: &App, xyz: [f32; 3]) -> Result<Vec3, String> {
     Ok(p)
 }
 
-fn locked(app: &App, idx: usize) -> bool {
+pub(super) fn locked(app: &App, idx: usize) -> bool {
     let world = &app.world;
     let selected = app.build.selection.iter().filter_map(|key| world.objects.index_of(key));
     let scripts = app
@@ -275,11 +318,11 @@ fn inspect(app: &App, id: Uuid, fresh: bool) -> Result<Step, String> {
         "name":name(app,id),"links":links,"names_complete":members.iter().all(|id|name(app,*id).is_some()),"names_fresh":fresh,
         "next_owner":app.build.props.get(&id).map(|p| super::creator::permissions(p.next_owner_mask)),
         "user_editing":locked(app,idx),"members":members,"position":pos.to_array(),"rotation":rot.to_array(),
-        "scale":o.scale.to_array(),"faces":faces,"modify":app.build.can_modify(w, idx)
+        "scale":o.scale.to_array(),"faces":faces,"mesh":mesh.is_some(),"modify":app.build.can_modify(w, idx)
     })))
 }
 
-fn individual(app: &App, idx: usize, linked: bool) -> Result<Box<BuildTool>, String> {
+pub(super) fn individual(app: &App, idx: usize, linked: bool) -> Result<Box<BuildTool>, String> {
     let mut tool = Box::<BuildTool>::default();
     let key = app.world.objects.get(idx).ok_or("unknown_object")?.key;
     tool.selection_linked = linked;
@@ -287,14 +330,25 @@ fn individual(app: &App, idx: usize, linked: bool) -> Result<Box<BuildTool>, Str
     Ok(tool)
 }
 
-fn flush(app: &mut App, tool: &mut BuildTool) {
+pub(super) fn flush(app: &mut App, tool: &mut BuildTool) {
     for cmd in tool.out.drain(..) {
         app.send(cmd);
     }
 }
 
-fn apply(app: &mut App, id: Uuid, item: Uuid, face: u8, kind: Surface) -> Result<Step, String> {
-    let idx = editable(app, id)?;
+fn apply(
+    app: &mut App,
+    id: Uuid,
+    item: Uuid,
+    face: u8,
+    kind: Surface,
+    check: &mut super::materials::Check,
+    verify: bool,
+) -> Result<Step, String> {
+    if check.expected.is_some() {
+        return check.poll(app, id, face, kind);
+    }
+    let idx = if verify { readable(app, id)? } else { editable(app, id)? };
     let mut tool = individual(app, idx, true)?;
     tool.refresh_selection_face_counts(&app.world, |id| app.scene.meshes.face_count(id));
     if !tool.face_count_known(&app.world, idx) {
@@ -318,6 +372,11 @@ fn apply(app: &mut App, id: Uuid, item: Uuid, face: u8, kind: Surface) -> Result
     if !compatible || item.asset_id.is_nil() {
         return Err("wrong_or_unavailable_inventory_asset".into());
     }
+    if verify {
+        check.expected = Some((item.id, item.asset_id, false));
+        check.read.begin(id, &[]);
+        return Ok(Step::Wait);
+    }
     if build::texture_copy::requires_contents(inv, item, app.world.agent_id) {
         return Err("item_requires_interactive_transfer".into());
     }
@@ -328,6 +387,7 @@ fn apply(app: &mut App, id: Uuid, item: Uuid, face: u8, kind: Surface) -> Result
         return Err("face_selection_changed".into());
     }
     tool.admit_item(&mut app.world, item, &[idx])?;
+    let first = app.build.out.len();
     match kind {
         Surface::Texture => tool.edit_faces(&mut app.world, |tf, _, _| tf.texture = asset),
         Surface::Material => app.build.gltf_update(
@@ -340,14 +400,14 @@ fn apply(app: &mut App, id: Uuid, item: Uuid, face: u8, kind: Surface) -> Result
             }],
         ),
     }
+    check.expected = Some((item, asset, !unchanged));
+    check.read.begin(id, &app.build.out[first..]);
     flush(app, &mut tool);
     if matches!(kind, Surface::Material) {
         // Keep capability tags in the viewer's shared reply table.
         app.flush_build();
     }
-    Ok(Step::Finish(
-        json!({"ok":true,"object":id,"face":face,"item":item,"submitted":!unchanged}),
-    ))
+    Ok(Step::Wait)
 }
 
 fn transform(
@@ -400,6 +460,9 @@ impl Edit {
             action,
             tool: None,
             linked: false,
+            check: Default::default(),
+            swap: Default::default(),
+            rez_target: None,
             before: None,
             lookup: None,
             interaction: None,
@@ -407,6 +470,7 @@ impl Edit {
     }
 
     pub(super) fn release(&mut self, app: &mut App) {
+        self.swap.release(app);
         if let Some(mut tool) = self.tool.take() {
             // A human may have selected an object during a link operation.
             tool.selection
@@ -418,6 +482,8 @@ impl Edit {
 
     pub(super) fn poll(&mut self, app: &mut App, session: Uuid) -> Result<Step, String> {
         match &self.action {
+            Action::ReplaceMesh { .. } => self.swap.poll(app, &self.action, &mut self.check.read),
+            Action::HudClick { x, y, expected, dry_run } => super::hud::click(app, *x, *y, *expected, *dry_run),
             Action::ScriptErrors { object } => {
                 let idx = app
                     .world
@@ -469,7 +535,8 @@ impl Edit {
                     self.lookup.as_ref().is_some_and(|q| q.pending.is_empty() && q.next == q.ids.len()),
                 )
             }
-            Action::Apply { object, item, face, kind } => apply(app, *object, *item, *face, *kind),
+            Action::Apply { object, item, face, kind } => apply(app, *object, *item, *face, *kind, &mut self.check, false),
+            Action::VerifyMaterial { object, item, face, kind } => apply(app, *object, *item, *face, *kind, &mut self.check, true),
             Action::Transform {
                 object,
                 position,
@@ -480,7 +547,15 @@ impl Edit {
                 if app.build.creation_pending() {
                     return Err("user_rezzing_check_world".into());
                 }
-                let target = point(app, *position)?;
+                let target = match self.rez_target {
+                    Some(p) => p,
+                    None => *self.rez_target.insert(position.resolve(app)?),
+                };
+                let path = if matches!(position, Placement::Forward { .. }) {
+                    RezPath::Vertical
+                } else {
+                    *rez_path
+                };
                 if let Some(before) = &self.before {
                     let mut created = app
                         .world
@@ -501,7 +576,8 @@ impl Edit {
                         return Ok(Step::Wait);
                     };
                     result["candidate"] = json!(true);
-                    result["rez_path"] = json!(rez_path);
+                    result["rez_path"] = json!(path);
+                    result["target"] = json!(target.to_array());
                     result["position_error_mm"] = json!(pos.distance(target) * 1000.0);
                     return Ok(Step::Finish(result));
                 }
@@ -514,7 +590,7 @@ impl Edit {
                 let command = crate::app::inventory_drag::mcp_rez(
                     &app.world,
                     key,
-                    rez_path.origin(target, || app.camera.position),
+                    path.origin(target, || app.camera.position),
                     target,
                     app.settings.build.rez_under_land_group,
                 )?;

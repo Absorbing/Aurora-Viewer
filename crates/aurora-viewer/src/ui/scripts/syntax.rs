@@ -577,14 +577,14 @@ impl Style {
 /// Tokenization and formats are cached per document, including skin/font changes.
 /// egui separately caches the shaped galley for the resulting layout job.
 #[derive(Default)]
-pub(super) struct Highlighter {
+pub(crate) struct Highlighter {
     style: Option<Style>,
     /// The keywords' generation the job was colored with
     /// (`lsl_keywords::generation`): a region's own keywords recolor it.
     keywords: u64,
     lua: bool,
     job: LayoutJob,
-    pub colors: Vec<ColorLiteral>,
+    pub(super) colors: Vec<ColorLiteral>,
     /// Character-indexed Find matches, cached with the highlighted layout.
     matches: Vec<Range<usize>>,
 }
@@ -606,7 +606,7 @@ impl Highlighter {
         .then_some(self.matches.as_slice())
     }
 
-    pub(super) fn custom(
+    pub(crate) fn custom(
         &mut self,
         source: &str,
         p: &Palette,
