@@ -66,6 +66,7 @@ const QUEUE_MOST: f32 = 440.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Category {
     All,
+    Scripts,
     Type(Choice),
 }
 
@@ -78,6 +79,9 @@ const TYPES: [(Choice, &str); 5] = [
 ];
 
 fn category(imports: &Imports) -> Category {
+    if imports.type_filters == [false; 5] {
+        return Category::Scripts;
+    }
     let shown: Vec<usize> = (0..5).filter(|&i| imports.type_filters[i]).collect();
     match shown.as_slice() {
         [one] => TYPES
@@ -90,6 +94,10 @@ fn category(imports: &Imports) -> Category {
 
 fn set_category(imports: &mut Imports, category: Category) {
     match category {
+        Category::Scripts => {
+            imports.choice = Choice::Bulk;
+            imports.type_filters = [false; 5];
+        }
         Category::All => {
             imports.choice = Choice::Bulk;
             imports.type_filters = [true; 5];
@@ -102,6 +110,8 @@ fn set_category(imports: &mut Imports, category: Category) {
             }
         }
     }
+    imports.scripts.focused = category == Category::Scripts;
+    imports.tab = Tab::Batch;
     imports.active = None;
     imports.reconcile_active();
 }
@@ -134,6 +144,7 @@ pub(super) fn show(
     prices: &Prices,
     actions: &mut Vec<Action>,
 ) {
+    imports.reconcile_active();
     imports.sync_image_limits(prefs);
     let mut open = imports.open;
     let busy = imports.busy() || imports.confirm;
@@ -276,10 +287,15 @@ pub(super) fn show(
         {
             let ui = &mut settings;
             let height = ui.available_height();
-            if imports.scripts.focused {
+            if imports.scripts.focused && imports.tab != Tab::Permissions {
                 crate::ui::scroll_area::ScrollArea::vertical()
                     .id_salt("script_settings")
-                    .show(ui, |ui| imports.scripts.settings(ui, p, &world.inventory));
+                    .show(ui, |ui| {
+                        if busy {
+                            ui.disable();
+                        }
+                        imports.scripts.settings(ui, p, &world.inventory);
+                    });
             } else if imports.tab == Tab::Permissions {
                 defaults_page(ui, p, imports, prefs, busy);
             } else {
@@ -340,11 +356,7 @@ pub(super) fn show(
             };
             (footer_margin, (queue_w - margin.sum().x).max(COMPOSITION))
         };
-        if imports.scripts.focused {
-            column(ui, "script_upload", footer, footer_margin, |ui| {
-                imports.scripts.footer(ui, p, &world.inventory)
-            });
-        } else if expanded > 0.5 {
+        if expanded > 0.5 {
             // the price over Options, as wide as the queue
             let (price, options) = footer.split_top_bottom_at_y(footer.bottom() - FOOTER);
             let price_margin = egui::Margin {
@@ -372,6 +384,9 @@ pub(super) fn show(
             column(ui, "import_preview_column", right, egui::Margin::ZERO, |ui| {
                 if imports.scripts.focused {
                     egui::Frame::new().inner_margin(12).show(ui, |ui| {
+                        if busy {
+                            ui.disable();
+                        }
                         imports.scripts.preview(ui, p, &mut imports.preview_expanded);
                     });
                 } else {
@@ -1757,7 +1772,7 @@ fn groups(imports: &Imports) -> Vec<Group> {
 /// import bar brings the files, Preferences › Build), the category switch,
 /// then the rows.
 fn queue(ui: &mut egui::Ui, p: &Palette, imports: &mut Imports, prices: &Prices, busy: bool, add: bool, actions: &mut Vec<Action>) {
-    let can_choose = !busy && imports.pending_files.is_none();
+    let can_choose = !busy && imports.pending_files.is_none() && !imports.scripts.loading();
     // folded to its rail: thumbnails only, the names in their tooltips
     let rail = ui.available_width() < QUEUE_LEAST - 40.0;
     if rail {
@@ -1772,23 +1787,22 @@ fn queue(ui: &mut egui::Ui, p: &Palette, imports: &mut Imports, prices: &Prices,
         // the type strip as the top row takes Add files' place: its top on
         // the first card's top, its labels on the card title's line and the
         // preview's tools' (human choice, round 14 grid test)
-        if !imports.scripts.focused {
-            category_switch(ui, p, imports, if add { CATEGORY_STRIP } else { ADD_ROW });
-        }
-    }
-    imports.scripts.rows(ui, p, rail);
-    if imports.scripts.focused {
-        return;
+        category_switch(ui, p, imports, if add { CATEGORY_STRIP } else { ADD_ROW });
     }
     imports.reconcile_active();
     let groups = groups(imports);
-    let shown: usize = groups.iter().map(|group| group.rows.len()).sum();
+    let scripts = if imports.scripts_visible() {
+        imports.scripts.drafts.len()
+    } else {
+        0
+    };
+    let shown = groups.iter().map(|group| group.rows.len()).sum::<usize>() + scripts;
     if rail {
         ui.add_space(8.0);
     } else {
         queue_heading(ui, p, imports, shown, can_choose, busy, actions);
     }
-    if imports.pending_files.is_some() {
+    if imports.pending_files.is_some() || imports.scripts.loading() {
         ui.horizontal(|ui| {
             ui.spinner();
             ui.label(aurora_i18n::tr!("import-loading"));
@@ -1815,6 +1829,9 @@ fn queue(ui: &mut egui::Ui, p: &Palette, imports: &mut Imports, prices: &Prices,
                 for &index in &group.streamed {
                     streamed_row(ui, p, imports, index, busy, rail, actions);
                 }
+            }
+            for index in 0..scripts {
+                script_row(ui, p, imports, index, busy, rail, actions);
             }
         });
 }
@@ -2151,13 +2168,11 @@ fn queue_heading(ui: &mut egui::Ui, p: &Palette, imports: &Imports, shown: usize
             .rect_filled(count, ui.visuals().widgets.inactive.corner_radius, p.raised);
         ui.painter().galley(count.min + Vec2::new(6.0, 2.0), galley, p.ink);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let any = imports.entries.iter().any(|entry| imports.cleared_by_clear(entry));
+            let clear_count = imports.entries.iter().filter(|e| imports.cleared_by_clear(e)).count() + imports.scripts.drafts.len();
+            let any = clear_count > 0;
             if any && can_choose {
                 let label = if ask {
-                    aurora_i18n::tr!(
-                        "import-queue-clear-ask",
-                        count = imports.entries.iter().filter(|e| imports.cleared_by_clear(e)).count()
-                    )
+                    aurora_i18n::tr!("import-queue-clear-ask", count = clear_count)
                 } else {
                     aurora_i18n::tr!("import-queue-clear").to_owned()
                 };
@@ -2175,6 +2190,7 @@ fn queue_heading(ui: &mut egui::Ui, p: &Palette, imports: &Imports, shown: usize
                                 .filter(|entry| imports.cleared_by_clear(entry))
                                 .map(|entry| Action::Remove(entry.id)),
                         );
+                        actions.extend(imports.scripts.drafts.iter().map(|d| Action::Remove(d.id)));
                     }
                     ask = !ask;
                 }
@@ -2205,7 +2221,7 @@ fn category_switch(ui: &mut egui::Ui, p: &Palette, imports: &mut Imports, height
         Category::All,
         "files-filled",
         aurora_i18n::tr!("import-category-all").to_owned(),
-        imports.entries.iter().filter(|e| Imports::listed(e)).count(),
+        imports.entries.iter().filter(|e| Imports::listed(e)).count() + imports.scripts.drafts.len(),
     )];
     // only the types in the queue (and the one chosen), so each is wide
     // enough for its icon and its count side by side
@@ -2218,6 +2234,14 @@ fn category_switch(ui: &mut egui::Ui, p: &Palette, imports: &mut Imports, height
         if count > 0 || current == Category::Type(choice) {
             options.push((Category::Type(choice), icon, choice.label().to_owned(), count));
         }
+    }
+    if !imports.scripts.drafts.is_empty() {
+        options.push((
+            Category::Scripts,
+            "code",
+            aurora_i18n::tr!("import-menu-scripts").to_owned(),
+            imports.scripts.drafts.len(),
+        ));
     }
     let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), egui::Sense::hover());
     ui.ctx()
@@ -2353,6 +2377,174 @@ pub(super) fn row_detail(entry: &Entry, options: import_texture::Options) -> Str
 }
 
 #[allow(clippy::too_many_arguments)]
+fn row_frame(ui: &mut egui::Ui, p: &Palette, selected: bool, rail: bool) -> (egui::Rect, egui::Response, egui::Rect) {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), egui::Sense::click());
+    let radius = ui.visuals().widgets.inactive.corner_radius;
+    // selected: tinted with a violet edge, as the filter's pill; the one
+    // solid violet face of the window is its main action
+    if selected {
+        ui.painter().rect_filled(rect, radius, p.bar.lerp_to_gamma(p.violet, 0.28));
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            crate::ui::widgets::border_stroke(p, egui::Stroke::new(1.0, p.violet_light.gamma_multiply(0.55))),
+            egui::StrokeKind::Inside,
+        );
+    } else if response.hovered() {
+        ui.painter().rect_filled(rect, radius, p.raised);
+    }
+    // the thumbnail: the texture itself, else the type's icon
+    let thumb = if rail {
+        egui::Rect::from_center_size(rect.center(), Vec2::splat(32.0))
+    } else {
+        egui::Rect::from_min_size(rect.left_center() + Vec2::new(8.0, -16.0), Vec2::splat(32.0))
+    };
+    ui.painter()
+        .rect_filled(thumb, radius, if selected { p.violet_light.gamma_multiply(0.35) } else { p.field });
+    (rect, response, thumb)
+}
+
+fn row_mark(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    id: Uuid,
+    response: &egui::Response,
+    thumb: egui::Rect,
+    rail: bool,
+    busy: bool,
+    actions: &mut Vec<Action>,
+) -> Option<egui::Rect> {
+    let rect = response.rect;
+    let mark = if rail {
+        egui::Rect::from_center_size(thumb.left_bottom() + Vec2::new(1.0, -1.0), Vec2::splat(12.0))
+    } else {
+        egui::Rect::from_center_size(rect.right_center() - Vec2::new(16.0, 0.0), Vec2::splat(16.0))
+    };
+    let remove = ui
+        .interact(
+            mark.expand(4.0),
+            ui.scope_id().with(("import_row_remove", id)),
+            if rail { egui::Sense::hover() } else { egui::Sense::click() },
+        )
+        .on_hover_text(aurora_i18n::tr!("common-remove"));
+    if remove.clicked() && !busy {
+        actions.push(Action::Remove(id));
+    }
+    if !busy && !rail && (response.hovered() || remove.hovered()) {
+        let color = if remove.hovered() { p.ink } else { p.muted };
+        paint_icon(ui, "x", mark, color);
+        None
+    } else {
+        Some(mark)
+    }
+}
+
+fn row_label(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    id: Uuid,
+    rect: egui::Rect,
+    thumb: egui::Rect,
+    name: &str,
+    detail: &str,
+    price: String,
+    rail: bool,
+) {
+    if !rail {
+        let mark = egui::Rect::from_center_size(rect.right_center() - Vec2::new(16.0, 0.0), Vec2::splat(16.0));
+        let price_galley = ui.painter().layout_no_wrap(price, egui::FontId::proportional(11.5), p.muted);
+        let price_pos = egui::pos2(
+            mark.left() - 6.0 - price_galley.size().x,
+            rect.center().y - price_galley.size().y / 2.0,
+        );
+        let text_left = thumb.right() + 9.0;
+        let text_width = (price_pos.x - 6.0 - text_left).max(10.0);
+        // one line each, cut with an ellipsis: a long name never runs into its
+        // detail (the whole name is in the row's tooltip)
+        widgets::paint_elided(
+            ui,
+            name,
+            egui::pos2(text_left, rect.center().y - 8.0),
+            text_width,
+            egui::FontId::proportional(13.0),
+            p.ink,
+        );
+        widgets::paint_elided(
+            ui,
+            detail,
+            egui::pos2(text_left, rect.center().y + 9.0),
+            text_width,
+            egui::FontId::proportional(11.5),
+            p.muted,
+        );
+        ui.painter().galley(price_pos, price_galley, p.muted);
+    }
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(egui::Id::unique(("import_queue_row", id)), rect));
+}
+
+fn script_row(ui: &mut egui::Ui, p: &Palette, imports: &mut Imports, index: usize, busy: bool, rail: bool, actions: &mut Vec<Action>) {
+    let selected = imports.scripts.focused && imports.scripts.active == index;
+    let draft = &imports.scripts.drafts[index];
+    let id = draft.id;
+    let (rect, response, thumb) = row_frame(ui, p, selected, rail);
+    paint_icon(
+        ui,
+        "code",
+        egui::Rect::from_center_size(thumb.center(), Vec2::splat(17.)),
+        p.violet_light,
+    );
+    let (detail, color) = draft.status(p);
+    if let Some(mark) = row_mark(ui, p, id, &response, thumb, rail, busy, actions) {
+        let icon = if !draft.selected {
+            "circle-dashed"
+        } else if color == p.danger || color == p.amber {
+            "alert-triangle-filled"
+        } else {
+            "circle-check-filled"
+        };
+        paint_icon(ui, icon, mark, color);
+    }
+    row_label(
+        ui,
+        p,
+        id,
+        rect,
+        thumb,
+        &draft.name,
+        detail,
+        aurora_i18n::tr!("import-free").to_owned(),
+        rail,
+    );
+    let response = response.on_hover_text(format!("{}\n{}", draft.file, detail));
+    if response.clicked() {
+        imports.scripts.active = index;
+        imports.scripts.focused = true;
+        imports.active = None;
+        imports.tab = Tab::Batch;
+    }
+    response.context_menu(|ui| {
+        let draft = &mut imports.scripts.drafts[index];
+        ui.add_enabled_ui(!busy && draft.can_select(), |ui| {
+            if crate::ui::menu::check(
+                ui,
+                p,
+                "file-upload-filled",
+                aurora_i18n::tr!("import-include-in-upload"),
+                draft.selected,
+                true,
+            ) {
+                draft.selected = !draft.selected;
+                ui.close();
+            }
+        });
+        if crate::ui::menu::item(ui, p, "trash-filled", aurora_i18n::tr!("common-remove")) && !busy {
+            actions.push(Action::Remove(id));
+            ui.close();
+        }
+    });
+}
+
 fn queue_row(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -2370,30 +2562,8 @@ fn queue_row(
     let id = entry.id;
     let local = entry.local;
     let selected = imports.active == Some(id);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), egui::Sense::click());
-    let radius = ui.visuals().widgets.inactive.corner_radius;
-    // selected: tinted with a violet edge, as the filter's pill; the one
-    // solid violet face of the window is its main action
-    if selected {
-        ui.painter().rect_filled(rect, radius, p.bar.lerp_to_gamma(p.violet, 0.28));
-        ui.painter().rect_stroke(
-            rect,
-            radius,
-            crate::ui::widgets::border_stroke(p, egui::Stroke::new(1.0, p.violet_light.gamma_multiply(0.55))),
-            egui::StrokeKind::Inside,
-        );
-    } else if response.hovered() {
-        ui.painter().rect_filled(rect, radius, p.raised);
-    }
+    let (rect, response, thumb) = row_frame(ui, p, selected, rail);
     let on_face = |normal: egui::Color32| normal;
-    // the thumbnail: the texture itself, else the type's icon
-    let thumb = if rail {
-        egui::Rect::from_center_size(rect.center(), Vec2::splat(32.0))
-    } else {
-        egui::Rect::from_min_size(rect.left_center() + Vec2::new(8.0, -16.0), Vec2::splat(32.0))
-    };
-    ui.painter()
-        .rect_filled(thumb, radius, if selected { p.violet_light.gamma_multiply(0.35) } else { p.field });
     match (&entry.source, &entry.preview) {
         (Some(Source::Texture(_) | Source::Stored(..)), Some(texture)) => {
             ui.painter().image(
@@ -2426,25 +2596,7 @@ fn queue_row(
     // the mark at the right end: ready, waiting, under way, done, refused;
     // under the pointer, an × that takes the row out of the queue. On the
     // rail: a small mark on the thumbnail's corner, Remove in the menu
-    let mark = if rail {
-        egui::Rect::from_center_size(thumb.left_bottom() + Vec2::new(1.0, -1.0), Vec2::splat(12.0))
-    } else {
-        egui::Rect::from_center_size(rect.right_center() - Vec2::new(16.0, 0.0), Vec2::splat(16.0))
-    };
-    let remove = ui
-        .interact(
-            mark.expand(4.0),
-            ui.scope_id().with(("import_row_remove", id)),
-            if rail { egui::Sense::hover() } else { egui::Sense::click() },
-        )
-        .on_hover_text(aurora_i18n::tr!("common-remove"));
-    if remove.clicked() && !busy {
-        actions.push(Action::Remove(id));
-    }
-    if !busy && !rail && (response.hovered() || remove.hovered()) {
-        let color = if remove.hovered() { on_face(p.ink) } else { on_face(p.muted) };
-        paint_icon(ui, "x", mark, color);
-    } else {
+    if let Some(mark) = row_mark(ui, p, id, &response, thumb, rail, busy, actions) {
         match &entry.status {
             // a check waiting for an answer: the AO's amber triangle, as on
             // "Checked for you" (coherence mockup, board 3)
@@ -2463,49 +2615,18 @@ fn queue_row(
             Status::Cancelled => paint_icon(ui, "circle-dashed", mark, on_face(p.muted)),
         }
     }
-    // on the rail: the thumbnail alone, its name in the tooltip
-    if !rail {
-        let price = match (&entry.source, cost) {
-            _ if local => String::new(),
-            (_, Some(0)) => aurora_i18n::tr!("import-free").to_owned(),
-            (_, Some(cost)) => format!("L$ {cost}"),
-            (Some(Source::Mesh(_)), None) => "L$ –".to_owned(),
-            _ => String::new(),
-        };
-        let price_galley = ui
-            .painter()
-            .layout_no_wrap(price, egui::FontId::proportional(11.5), on_face(p.muted));
-        let price_pos = egui::pos2(
-            mark.left() - 6.0 - price_galley.size().x,
-            rect.center().y - price_galley.size().y / 2.0,
-        );
-        let text_left = thumb.right() + 9.0;
-        let text_width = (price_pos.x - 6.0 - text_left).max(10.0);
-        // one line each, cut with an ellipsis: a long name never runs into its
-        // detail (the whole name is in the row's tooltip)
-        widgets::paint_elided(
-            ui,
-            &entry.name,
-            egui::pos2(text_left, rect.center().y - 8.0),
-            text_width,
-            egui::FontId::proportional(13.0),
-            on_face(p.ink),
-        );
-        widgets::paint_elided(
-            ui,
-            &row_detail(entry, options),
-            egui::pos2(text_left, rect.center().y + 9.0),
-            text_width,
-            egui::FontId::proportional(11.5),
-            on_face(p.muted),
-        );
-        ui.painter().galley(price_pos, price_galley, on_face(p.muted));
-    }
-    ui.ctx()
-        .data_mut(|data| data.insert_temp(egui::Id::unique(("import_queue_row", id)), rect));
+    let price = match (&entry.source, cost) {
+        _ if local => String::new(),
+        (_, Some(0)) => aurora_i18n::tr!("import-free").to_owned(),
+        (_, Some(cost)) => format!("L$ {cost}"),
+        (Some(Source::Mesh(_)), None) => "L$ –".to_owned(),
+        _ => String::new(),
+    };
+    row_label(ui, p, id, rect, thumb, &entry.name, &row_detail(entry, options), price, rail);
     let hover = format!("{}\n{}\n{}", entry.name, entry.path.display(), status(entry));
     let response = response.on_hover_text(hover);
     if response.clicked() {
+        imports.scripts.focused = false;
         imports.active = Some(id);
         imports.tab = Tab::Batch;
         if matches!(imports.entries[index].source, Some(Source::Animation { .. })) {
@@ -2673,7 +2794,9 @@ fn footer_bar(
         .iter()
         .filter(|e| imports.choice.accepts(e) && e.selected && matches!(e.status, Status::Ready))
         .collect();
-    let count = selected.len();
+    let scripts = imports.scripts.selected().count();
+    let count = selected.len() + scripts;
+    let scripts_ready = imports.scripts.valid_batch(&world.inventory);
     // each selected mesh: its id, quoted, ready to be quoted
     let meshes: Vec<(Uuid, bool, bool)> = selected
         .iter()
@@ -2710,13 +2833,16 @@ fn footer_bar(
             *shown = true;
         }
     }
-    let hidden_names: Vec<String> = imports
+    let mut hidden_names: Vec<String> = imports
         .entries
         .iter()
         .zip(&shown_rows)
         .filter(|(e, shown)| imports.choice.accepts(e) && e.selected && matches!(e.status, Status::Ready) && !**shown)
         .map(|(e, _)| e.name.clone())
         .collect();
+    if !imports.scripts_visible() {
+        hidden_names.extend(imports.scripts.selected().map(|draft| draft.name.clone()));
+    }
     let hidden = hidden_names.len();
     let total = imports.total(prices);
     let unquoted: Vec<Uuid> = meshes.iter().filter(|(_, quoted, _)| !quoted).map(|(id, ..)| *id).collect();
@@ -2793,7 +2919,7 @@ fn footer_bar(
                     None => aurora_i18n::tr!("import-upload").to_owned(),
                 };
                 if ui
-                    .add_enabled_ui(total.is_some(), |ui| {
+                    .add_enabled_ui(total.is_some() && scripts_ready && count > 0, |ui| {
                         action_button(ui, p, "file-upload-filled", &label, ActionKind::Primary, size)
                     })
                     .inner
@@ -2816,6 +2942,7 @@ fn footer_bar(
                 .iter()
                 .find(|e| matches!(e.status, Status::Uploading | Status::Preparing))
                 .map(|e| e.name.clone())
+                .or_else(|| imports.scripts.current_name())
                 .unwrap_or_default();
             ui.label(
                 RichText::new(aurora_i18n::tr!(
@@ -2850,6 +2977,7 @@ fn footer_bar(
         if imports.message.is_empty()
             && imports.spent == 0
             && imports.pending_files.is_none()
+            && imports.scripts.drafts.is_empty()
             && imports.entries.iter().all(|e| !Imports::listed(e))
         {
             return;
@@ -2932,6 +3060,7 @@ fn footer_bar(
                 }
             } else {
                 let can_upload = connected
+                    && scripts_ready
                     && !mesh_blocked(imports, connected, world.agent_id)
                     && imports.pending_files.is_none()
                     && imports.folder_plan_valid(world)

@@ -383,6 +383,7 @@ mod safe_graphics;
 mod script_clicks;
 pub(crate) mod script_import;
 mod script_recovery;
+mod script_watch;
 mod scripts;
 mod second_camera;
 mod selection_turn;
@@ -1680,6 +1681,7 @@ pub struct App {
     task_notecards: std::collections::HashMap<(uuid::Uuid, uuid::Uuid), task_notecards::TaskNotecard>,
     demo_documents: std::collections::HashMap<uuid::Uuid, Vec<u8>>,
     script_editors: ui::scripts::Editors,
+    script_watch: script_watch::Watches,
     /// The scripts an earlier session left unsaved (app/script_recovery.rs).
     script_recovery: script_recovery::Recovery,
     demo_script_sources: std::collections::HashMap<aurora_net::scripts::ScriptTarget, String>,
@@ -3186,6 +3188,7 @@ impl App {
             task_notecards: Default::default(),
             demo_documents: Default::default(),
             script_editors: Default::default(),
+            script_watch: Default::default(),
             script_recovery: Default::default(),
             demo_script_sources: Default::default(),
             demo_script_experiences: Default::default(),
@@ -4780,6 +4783,7 @@ impl App {
         // doing for them goes
         self.toolbar_ui.notecards.session_ended();
         self.script_editors.disconnected();
+        self.script_watch = Default::default();
         // the editor sync's server ends with the session
         self.editor_sync.stop();
         self.demo_script_sources.clear();
@@ -5128,12 +5132,14 @@ impl App {
             return;
         }
         if let NetEvent::ScriptImported { request, item, saved } = ev {
-            self.script_import_done(request, *item, saved);
+            if !self.mcp_imported_script(request, &item, &saved) {
+                self.script_import_done(request, *item, saved);
+            }
             return;
         }
         if let NetEvent::InventoryContentSaved { request, item, result } = ev {
             if let Err(reason) = &result
-                && self.script_import_failed(request, item, reason)
+                && (self.mcp_import_failed(request, item, reason) || self.script_import_failed(request, item, reason))
             {
                 return;
             }
@@ -9053,6 +9059,9 @@ impl App {
         let covered = matches!(self.screen, Screen::Loading { .. }) || self.tp_overlay.as_ref().is_some_and(|o| o.end.is_none());
         self.hold_picks();
         while let Ok((sent, ev)) = self.net.events.try_recv() {
+            if let NetEvent::GltfOverrides { handle, local_id, sides } = &ev {
+                self.mcp_observe_gltf(sent, *handle, *local_id, sides);
+            }
             if let NetEvent::ObjectUpdates { handle, objects } = &ev
                 && Some(*handle) == self.world.main_region
             {
@@ -13014,6 +13023,7 @@ impl App {
             event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
         }
         self.script_import_tick();
+        self.script_watch_tick();
         self.mcp_tick();
         let locked = self.session_locked();
         // the window's state on Wayland has two readers, the mute when
@@ -13964,6 +13974,8 @@ impl App {
         self.update_autopilot(dt);
         self.update_selection_turn(dt);
         self.vr_update_body_follow(typing, dt);
+        let manual_input = self.input;
+        self.mcp_drive_frame();
         if self.in_world() && self.settings.automatic_land {
             self.world.auto_land(&self.input);
         }
@@ -14221,6 +14233,7 @@ impl App {
                 self.net.set_controls(c);
             }
         }
+        self.input = manual_input;
         self.update_voice();
         self.update_radar();
         self.update_bridge();

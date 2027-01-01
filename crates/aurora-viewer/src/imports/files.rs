@@ -1255,6 +1255,11 @@ impl Imports {
         }
         let sound_limit = self.sound_limit;
         let prefs = self.load_preferences.clone();
+        // The script-only filter is a display state. A mixed picker must
+        // still load materials, meshes and maps and show the new rows.
+        if !local && self.type_filters == [false; 5] {
+            self.type_filters = [true; 5];
+        }
         let filters = self.type_filters;
         let budget = self.batch_budget();
         let tx = self.tx.clone();

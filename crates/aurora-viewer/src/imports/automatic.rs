@@ -14,9 +14,13 @@ pub(super) struct Confirmed {
 }
 
 impl Confirmed {
+    pub(super) fn includes_scripts(&self) -> bool {
+        self.choice == Choice::Bulk && self.only.is_none()
+    }
     /// Whether the upload takes `entry`, once its folders are made: the rows
     /// ticked meanwhile for another upload are not its own.
     pub(super) fn takes(&self, entry: &Entry) -> bool {
+        // Only the original selected upload can use a delayed confirmation.
         self.choice.accepts(entry)
             && entry.selected
             && matches!(entry.status, Status::Ready)
@@ -35,7 +39,9 @@ impl Imports {
         if self.busy() || self.pending_files.is_some() {
             return;
         }
-        if !self.folder_plan_valid(world) {
+        if (self.choice == Choice::Bulk && self.only.is_none() && !self.scripts.valid_batch(&world.inventory))
+            || !self.folder_plan_valid(world)
+        {
             self.message = aurora_i18n::tr!("import-invalid-request").into();
             return;
         }

@@ -311,6 +311,37 @@ impl Harness {
         panic!("replacement never finished: {:?}", self.tool.replacement.job);
     }
 
+    fn reach_agent_audit(&mut self) {
+        self.only_target_script();
+        self.tool.replacement.options.contents = true;
+        self.tool.replacement.options.size = true;
+        self.tool.apply_replacement(&self.world);
+        let job = self.tool.replacement.job.as_mut().unwrap();
+        job.mcp_tolerance = Some(0.005);
+        job.approved = true;
+        for _ in 0..90 {
+            self.step();
+            if self.tool.replacement.job.as_ref().unwrap().audit_pending() {
+                self.step(); // Deliver the post-link property, inventory and object replies.
+                assert!(self.tool.replacement.job.as_ref().unwrap().audit_pending());
+                assert!(!self.script_changes.iter().any(|(_, running)| *running));
+                return;
+            }
+        }
+        panic!("agent audit never started: {:?}", self.tool.replacement.job);
+    }
+
+    fn finish_agent(&mut self, appearance: Result<(), &'static str>) -> &Job {
+        self.tool.replacement.job.as_mut().unwrap().confirm_appearance(appearance);
+        for _ in 0..120 {
+            self.step();
+            if self.tool.replacement.job.as_ref().unwrap().stage.terminal() {
+                return self.tool.replacement.job.as_ref().unwrap();
+            }
+        }
+        panic!("agent replacement never ended: {:?}", self.tool.replacement.job);
+    }
+
     fn ids(&self, root: u32) -> Vec<Uuid> {
         let root = self.world.objects.index_of_uuid(&demo::id(root)).unwrap();
         family(&self.world, root)
@@ -348,6 +379,117 @@ impl Harness {
             }
         }
     }
+}
+
+#[test]
+fn mcp_replacement_waits_for_post_link_appearance_before_resuming_scripts() {
+    let mut h = Harness::new(demo::TARGET);
+    h.reach_agent_audit();
+    h.step();
+    assert!(h.tool.replacement.job.as_ref().unwrap().audit_pending());
+    assert!(!h.script_changes.iter().any(|(_, running)| *running));
+    let job = h.finish_agent(Ok(()));
+    assert_eq!(job.stage, Stage::Done, "{job:?}");
+    assert_eq!(job.rollback_status(), "not_needed");
+    assert!(h.script_changes.contains(&(demo::id(demo::SOURCE), true)));
+    assert_eq!(h.ids(demo::ROOT)[8], demo::id(demo::SOURCE));
+    assert!(h.world.objects.index_of_uuid(&demo::id(demo::TARGET)).is_some());
+}
+
+#[test]
+fn mcp_replacement_rolls_back_on_face_inventory_permission_or_transform_mismatch() {
+    for reason in [
+        "post_relink_appearance_mismatch",
+        "contents_changed",
+        "permissions_changed",
+        "placement_changed",
+    ] {
+        let mut h = Harness::new(demo::TARGET);
+        let original = h.ids(demo::ROOT);
+        h.reach_agent_audit();
+        let id = demo::id(demo::SOURCE);
+        let appearance = match reason {
+            "contents_changed" => {
+                // A same-named script with a different asset is not a match.
+                h.tool.contents.objects.get_mut(&id).unwrap().items[0].asset_id = Uuid::new_v4();
+                Ok(())
+            }
+            "permissions_changed" => {
+                h.tool.props.get_mut(&id).unwrap().next_owner_mask ^= perm::COPY;
+                Ok(())
+            }
+            "placement_changed" => {
+                let idx = h.world.objects.index_of_uuid(&id).unwrap();
+                h.world.objects.get_mut(idx).unwrap().position.x += 0.006;
+                Ok(())
+            }
+            _ => Err(reason),
+        };
+        let job = h.finish_agent(appearance);
+        assert_eq!(job.stage, Stage::Failed, "{job:?}");
+        assert_eq!(job.audit_failure(), Some(reason));
+        assert_eq!(job.rollback_status(), "linkset_restored", "{job:?}");
+        assert!(job.backup_folder().is_some());
+        assert_eq!(h.ids(demo::ROOT), original);
+        assert!(h.tool.contents.objects[&id].items.is_empty());
+        assert_eq!(h.tool.contents.objects[&demo::id(demo::TARGET)].items.len(), 1);
+        assert!(!h.script_changes.contains(&(id, true)));
+        assert!(h.script_changes.contains(&(demo::id(demo::TARGET), true)));
+    }
+}
+
+#[test]
+fn mcp_recovery_skips_missing_copied_scripts_only_after_a_fresh_inventory() {
+    let mut h = Harness::new(demo::TARGET);
+    let original = h.ids(demo::ROOT);
+    h.reach_agent_audit();
+    let id = demo::id(demo::SOURCE);
+    let source = h.tool.contents.objects.get_mut(&id).unwrap();
+    let copy = source.items.pop().unwrap();
+    h.sim.reply(
+        &h.server,
+        &BuildCmd::RemoveTaskInventory {
+            handle: h.server.main_region.unwrap(),
+            local_id: demo::SOURCE,
+            item_id: copy.item_id,
+        },
+    );
+    let job = h.finish_agent(Ok(()));
+    assert_eq!(job.audit_failure(), Some("contents_changed"));
+    assert_eq!(job.rollback_status(), "linkset_restored", "{job:?}");
+    assert_eq!(h.ids(demo::ROOT), original);
+    assert!(!h.script_changes.iter().any(|(object, _)| *object == id));
+    assert!(h.script_changes.contains(&(demo::id(demo::TARGET), true)));
+}
+
+#[test]
+fn mcp_recovery_retains_unconfirmed_items_and_restores_paused_originals() {
+    let mut h = Harness::new(demo::TARGET);
+    h.only_target_script();
+    h.suppress_copy_confirmation = true;
+    h.tool.replacement.options.contents = true;
+    h.tool.apply_replacement(&h.world);
+    let job = h.tool.replacement.job.as_mut().unwrap();
+    job.mcp_tolerance = Some(0.005);
+    job.approved = true;
+    let job = h.finish_agent(Ok(()));
+    assert_eq!(job.stage, Stage::Failed);
+    assert_eq!(job.rollback_status(), "incomplete", "{job:?}");
+    assert!(job.backup_folder().is_some());
+    assert!(h.script_changes.contains(&(demo::id(demo::TARGET), true)));
+    assert_eq!(h.tool.contents.objects[&demo::id(demo::SOURCE)].items.len(), 1);
+    assert_eq!(h.tool.contents.objects[&demo::id(demo::TARGET)].items.len(), 1);
+}
+
+#[test]
+fn mcp_recovery_does_not_claim_success_for_an_unconfirmed_relink() {
+    let mut h = Harness::new(demo::TARGET);
+    h.reach_agent_audit();
+    h.drop_link = true;
+    let job = h.finish_agent(Err("post_relink_appearance_mismatch"));
+    assert_eq!(job.stage, Stage::Failed);
+    assert_eq!(job.rollback_status(), "incomplete");
+    assert!(job.backup_folder().is_some());
 }
 
 #[test]

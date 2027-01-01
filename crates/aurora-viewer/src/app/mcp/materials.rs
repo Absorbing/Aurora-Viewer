@@ -1,6 +1,7 @@
 //! Compare with a full simulator update after the write. An optimistic
 //! texture entry, or an accepted HTTP request by itself, is not confirmation.
-use super::{App, Step, Surface, objects};
+use super::{App, Step, Surface, Work, objects};
+use aurora_assets::material::PbrOverride;
 use aurora_net::{NetCommand, build::BuildCmd, objects::ObjectUpdate};
 use aurora_prim::te::TextureFace;
 use serde_json::json;
@@ -15,15 +16,48 @@ pub(super) struct Readback {
     started: Option<Instant>,
     requested: Option<Instant>,
     pub observed: Option<Vec<(TextureFace, Uuid)>>,
+    pub overrides: Option<Vec<(u8, PbrOverride)>>,
 }
-fn material(list: &[(u8, Uuid)], face: u8) -> Uuid {
+
+impl App {
+    // ModifyMaterialParams writes the optimistic override to the world
+    // immediately. Listen separately to the region's complete side list.
+    pub(in crate::app) fn mcp_observe_gltf(&mut self, sent: Instant, handle: u64, local_id: u32, sides: &[(u8, aurora_llsd::Llsd)]) {
+        if let Some(Work::Object(edit)) = self.mcp.job.as_mut().map(|j| &mut j.work) {
+            let read = &mut edit.check.read;
+            if read.started.is_some_and(|since| sent >= since)
+                && self
+                    .world
+                    .objects
+                    .index_of_uuid(&read.object)
+                    .and_then(|i| self.world.objects.get(i))
+                    .is_some_and(|o| o.key.region == handle && o.key.local_id == local_id)
+            {
+                read.overrides = Some(sides.iter().map(|(face, data)| (*face, PbrOverride::from_llsd(data))).collect());
+            }
+        }
+    }
+}
+pub(super) fn material(list: &[(u8, Uuid)], face: u8) -> Uuid {
     list.iter()
         .find(|(f, _)| *f == face)
         .or_else(|| list.iter().find(|(f, _)| *f == u8::MAX))
         .map_or(Uuid::nil(), |(_, id)| *id)
 }
 impl Readback {
+    pub fn await_override(&self) -> Result<bool, String> {
+        if self.overrides.is_some() {
+            return Ok(true);
+        }
+        if self.started.is_some_and(|since| since.elapsed() > Duration::from_secs(14)) {
+            return Err("override_readback_unavailable".into());
+        }
+        Ok(false)
+    }
     pub fn begin(&mut self, object: Uuid, commands: &[NetCommand]) {
+        // A replacement reuses this observer after the relink. Forget the
+        // staging echo and any old request window before inspecting it again.
+        *self = Self::default();
         self.object = object;
         self.started = Some(Instant::now());
         self.caps = commands
@@ -132,5 +166,25 @@ mod tests {
         assert_eq!(material(&list, 1), b);
         assert_eq!(material(&list, 7), a);
         assert!(material(&[], 1).is_nil());
+    }
+
+    #[test]
+    fn second_read_requires_a_new_full_update() {
+        let id = Uuid::new_v4();
+        let mut read = Readback {
+            observed: Some(Vec::new()),
+            overrides: Some(Vec::new()),
+            requested: Some(Instant::now()),
+            failed: true,
+            ..Default::default()
+        };
+        read.begin(id, &[]);
+        assert!(read.observed.is_none() && read.requested.is_none() && !read.failed);
+        assert!(read.overrides.is_none());
+        assert_eq!(read.await_override(), Ok(false));
+        read.started = Some(Instant::now() - Duration::from_secs(15));
+        assert!(read.await_override().is_err());
+        read.overrides = Some(Vec::new());
+        assert_eq!(read.await_override(), Ok(true));
     }
 }

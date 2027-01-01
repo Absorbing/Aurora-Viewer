@@ -298,6 +298,18 @@ pub(super) fn body(
     if e.loaded && !e.can_edit {
         ui.label(RichText::new(aurora_i18n::tr!("script-read-only")).color(p.warn));
     }
+    if let Some(watch) = &e.watch {
+        ui.horizontal(|ui| {
+            if flat_button(ui, p, aurora_i18n::tr!("script-watch-unmap")).clicked() {
+                actions.push(Action::Unmap(e.target));
+            }
+            let color = if watch.warning { p.warn } else { p.muted };
+            let name = watch.file.rsplit(['/', '\\']).next().unwrap_or_default();
+            let label = format!("{} · {name}", watch.status);
+            ui.add(egui::Label::new(RichText::new(label).color(color)).truncate())
+                .on_hover_text(format!("{}\n{}", watch.status, watch.file));
+        });
+    }
     if settings.preprocessor || e.tools.has_processed || e.tools.processed {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut e.tools.processed, false, aurora_i18n::tr!("script-tab-source"));

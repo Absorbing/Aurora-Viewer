@@ -13,6 +13,8 @@ pub(super) struct Row {
     pub name: String,
     pub object: Option<Uuid>,
     pub item: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub assets: std::collections::BTreeMap<String, Uuid>,
     pub position: [f32; 3],
     pub rotation: Option<[f32; 4]>,
     pub scale: Option<[f32; 3]>,

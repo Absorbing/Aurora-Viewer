@@ -2464,3 +2464,100 @@ fn options_is_whole_beside_a_folded_queue_in_large_letters() {
         }
     }
 }
+
+impl Fixture {
+    fn queue_lsl(&mut self, name: &str) -> Uuid {
+        let path = std::env::temp_dir().join(format!("{}.lsl", Uuid::new_v4()));
+        std::fs::write(&path, "default { state_entry() { llOwnerSay(\"Ready\"); } }").unwrap();
+        let id = self.imports.scripts.add_test_draft(&path);
+        std::fs::remove_file(path).unwrap();
+        self.imports.scripts.drafts.last_mut().unwrap().name = name.into();
+        id
+    }
+}
+
+#[test]
+fn unified_import_script_rows_share_the_asset_queue_and_switch_the_preview() {
+    let mut f = Fixture::new();
+    let mesh = f.imports.entries[0].id;
+    let texture = f.imports.entries[1].id;
+    let drive = f.queue_lsl("Drive");
+    let lights = f.queue_lsl("Lights");
+    f.settle();
+    let row = |id| f.rect(("import_queue_row", id));
+    assert!(row(mesh).bottom() <= row(texture).top());
+    assert!(row(texture).bottom() <= row(drive).top());
+    assert!(row(drive).bottom() <= row(lights).top());
+
+    f.click_row(lights);
+    let output = f.settle();
+    assert!(f.imports.scripts.focused);
+    assert_eq!(f.imports.scripts.active, 1);
+    assert_eq!(f.imports.active, None);
+    assert!(has_text(&output, aurora_i18n::tr!("lsl-import-preview")));
+    assert!(!has_text(&output, aurora_i18n::tr!("import-collision")));
+    assert!(f.ctx.memory(|m| m.area_rect(egui::Id::unique(WINDOW))).is_some());
+
+    f.click_row(texture);
+    let output = f.settle();
+    assert!(!f.imports.scripts.focused);
+    assert_eq!(f.imports.active, Some(texture));
+    assert!(has_text(&output, aurora_i18n::tr!("import-card-size")));
+    assert!(!has_text(&output, aurora_i18n::tr!("lsl-import-preview")));
+    assert_eq!(f.imports.scripts.selected().count(), 2);
+    assert!(f.imports.entries.iter().all(|e| e.selected));
+}
+
+#[test]
+fn unified_import_scripts_filter_and_last_removal_return_to_the_remaining_assets() {
+    let mut f = Fixture::new();
+    let id = f.queue_lsl("Drive");
+    f.settle();
+    // Everything, Mesh, Texture, LSL scripts occupy the one category strip.
+    let strip = f.rect("import_category_strip").shrink(2.0);
+    f.click_at(egui::pos2(strip.right() - strip.width() / 8.0, strip.center().y));
+    let output = f.settle();
+    assert!(f.imports.scripts.focused);
+    assert!(f.imports.visible_indices().is_empty());
+    assert!(has_text(&output, aurora_i18n::tr!("lsl-import-preview")));
+    assert!(f.imports.entries.iter().all(|e| e.selected));
+    assert!(f.imports.scripts.remove(id));
+    f.settle();
+    assert!(!f.imports.scripts.focused);
+    assert_eq!(f.imports.visible_indices(), vec![0, 1]);
+    assert_eq!(f.imports.active, Some(f.imports.entries[0].id));
+}
+
+#[test]
+fn unified_import_confirmation_names_checked_hidden_scripts_without_adding_fees() {
+    let mut f = Fixture::new();
+    f.imports.entries.remove(0);
+    f.imports.demo_started = true;
+    f.imports.confirm = true;
+    let before = f.imports.total(&f.imports.demo_prices()).unwrap();
+    f.queue_lsl("Drive");
+    f.imports.type_filters = [false; 5];
+    f.imports.type_filters[Imports::type_index(Choice::Texture).unwrap()] = true;
+    let note = aurora_i18n::tr!("import-confirm-hidden", count = 1, names = "Drive");
+    let shown = |f: &mut Fixture| {
+        f.settle()
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains(note.as_str())))
+    };
+    assert!(shown(&mut f));
+    assert_eq!(f.imports.total(&f.imports.demo_prices()), Some(before));
+    f.imports.scripts.drafts[0].selected = false;
+    assert!(!shown(&mut f));
+}
+
+#[test]
+fn unified_import_script_only_queue_opens_preview_and_has_no_fee() {
+    let mut f = Fixture::new();
+    f.imports.entries.clear();
+    f.queue_lsl("Drive");
+    let output = f.settle();
+    assert!(f.imports.scripts.focused);
+    assert!(has_text(&output, aurora_i18n::tr!("lsl-import-preview")));
+    assert_eq!(f.imports.total(&f.imports.demo_prices()), Some(0));
+}

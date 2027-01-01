@@ -527,6 +527,7 @@ fn session(ui: &mut Ui, p: &Palette, s: &mut Panel) {
         caption(ui, p, tr!("mcp-summary"));
         caption(ui, p, tr!("mcp-act-notice"));
     }
+    ui.checkbox(&mut s.control_access, tr!("mcp-control-access"));
     ui.checkbox(&mut s.hud_access, tr!("mcp-hud-access"));
     if s.hud_access {
         caption(ui, p, tr!("mcp-hud-notice"));
@@ -645,10 +646,14 @@ impl App {
         if let Some(account) = account {
             self.mcp.journal.open(account, self.world.inventory.root);
         }
+        let previous_root = self.mcp.root.clone();
         self.mcp.restore_folder(account, &self.settings.mcp_import_folders);
         let ready = self.mcp_ready();
         let restricted = !ready || self.world.rlva.has("showinv");
         let (stop, cancel) = self.mcp.show(ctx, p, &mut self.panels.mcp, agent, ready, restricted);
+        if self.mcp.root != previous_root {
+            self.script_watch.stop_mcp();
+        }
         // Commit a typed path on blur, close or Start, and a picked path when the chooser returns.
         if (self.mcp.server.is_some() || !self.panels.mcp || !ctx.memory(|m| m.has_focus(folder_field())))
             && self.mcp.remember_folder(&mut self.settings.mcp_import_folders)

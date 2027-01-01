@@ -483,6 +483,8 @@ impl Edit {
     pub(super) fn poll(&mut self, app: &mut App, session: Uuid) -> Result<Step, String> {
         match &self.action {
             Action::ReplaceMesh { .. } => self.swap.poll(app, &self.action, &mut self.check.read),
+            Action::Controls { keys, duration_ms } => super::controls::set(app, session, keys, *duration_ms),
+            Action::HudElements { offset } => super::hud::elements(app, *offset),
             Action::HudClick { x, y, expected, dry_run } => super::hud::click(app, *x, *y, *expected, *dry_run),
             Action::ScriptErrors { object } => {
                 let idx = app

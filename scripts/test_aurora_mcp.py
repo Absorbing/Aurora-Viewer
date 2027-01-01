@@ -21,6 +21,78 @@ def rpc(method, params=None, ident=1):
 
 
 class Protocol(unittest.TestCase):
+    def test_deployment_plans_every_target_before_saving_and_stops_on_failure(self):
+        a, b, item = (str(mcp.uuid.uuid4()) for _ in range(3))
+        args = dict(name="Drive", path="src/Drive.lsl", screenshot=False, watch=True,
+                    targets=[dict(object=a), dict(object=b, item=item)])
+        listing = [dict(ok=True, total=0, items=[]),
+                   dict(ok=True, total=2, items=[dict(name="Wheel")]),
+                   dict(ok=True, total=2, items=[dict(name="Drive", type=10, item=item)])]
+        with patch.object(mcp, "exchange", side_effect=listing) as ex:
+            reply = mcp.call("aurora_deploy_script", args)
+            self.assertEqual([c.args[0]["type"] for c in ex.call_args_list], ["contents"] * 3)
+            self.assertEqual(ex.call_args_list[-1].args[0]["offset"], 1)
+            self.assertEqual([t["operation"] for t in json.loads(reply["content"][0]["text"])["targets"]], ["create", "update"])
+        with patch.object(mcp, "exchange", side_effect=listing + [dict(ok=False, error="compile_failed")]) as ex:
+            reply = mcp.call("aurora_deploy_script", dict(args, dry_run=False))
+            self.assertTrue(reply["isError"])
+            self.assertEqual(json.loads(reply["content"][0]["text"])["skipped"], 1)
+            self.assertEqual(ex.call_count, 4)
+            self.assertTrue(ex.call_args.args[0]["watch"])
+        with patch.object(mcp, "exchange", side_effect=[listing[0], listing[0]]) as ex:
+            reply = mcp.call("aurora_deploy_script", dict(args, dry_run=False))
+            self.assertEqual(json.loads(reply["content"][0]["text"])["attempted"], 0)
+            self.assertEqual(ex.call_count, 2)
+        with patch.object(mcp, "exchange") as ex:
+            for bad in (dict(targets=[dict(object=a), dict(object=a)]), dict(targets=[dict(object="wrong")]),
+                        dict(dry_run=1), dict(path="../file.lsl")):
+                with self.assertRaises(ValueError):
+                    mcp.call("aurora_deploy_script", dict(args, **bad))
+            ex.assert_not_called()
+
+    def test_manifests_replay_requires_explicit_execution_and_clamps_spending(self):
+        saved = dict(ok=True, id="abc", plan=dict(name="Truck", max_cost=17, packages=[]))
+        with patch.object(mcp, "exchange", return_value=saved) as ex:
+            reply = mcp.call("aurora_run_manifest", dict(id="abc"))
+            self.assertEqual(json.loads(reply["content"][0]["text"])["effective_max_cost"], 0)
+            self.assertEqual(ex.call_count, 1)
+        for allowed, expected in [(0, 0), (4, 4), (60, 17)]:
+            with patch.object(mcp, "exchange", side_effect=[saved, dict(ok=True, job="job")]) as ex:
+                mcp.call("aurora_run_manifest", dict(id="abc", dry_run=False, max_cost=allowed))
+                self.assertEqual(ex.call_args.args[0]["plan"]["max_cost"], expected)
+                self.assertEqual([c.args[0]["type"] for c in ex.call_args_list], ["manifests", "install"])
+
+    def test_dependency_discovery_uses_viewer_pages_and_flags_ambiguous_names(self):
+        files = ["kit/RC_Cab_HIGH.dae", "kit/RC_Cab_medium.dae", "kit/RC_Cab_collision.dae",
+                 "kit/RC_Paint.gltf", "kit/RC_Body.png", "kit/RC_Frame_low.dae", "kit/RC_Rig.lsl", "kit/Ignore.lsl"]
+        with patch.object(mcp, "exchange", side_effect=[
+                dict(ok=True, import_folder="base", files=files[:3], next_offset=100),
+                dict(ok=True, import_folder="base", files=files[3:], next_offset=None)]) as ex:
+            result = mcp.call("aurora_dependencies", dict(directory="kit", prefix="rc_", screenshot=False))
+            data = json.loads(result["content"][0]["text"])
+            self.assertEqual(ex.call_args.args[0]["offset"], 100)
+            self.assertEqual(data["meshes"][0]["medium"], files[1])
+            self.assertEqual(data["meshes"][0]["physics"], files[2])
+            self.assertEqual(data["textures"][0]["spec"]["path"], files[4])
+            self.assertEqual(data["scripts"], [dict(name="RC_Rig", path=files[6])])
+            self.assertEqual(len(data["review"]), 2)
+
+    def test_watch_and_movement_contracts(self):
+        with patch.object(mcp, "exchange", return_value=dict(ok=True)) as ex:
+            mcp.call("aurora_import_script", dict(path="Drive.lsl", watch=True))
+            self.assertEqual(ex.call_args.args[0], dict(type="import_script", path="Drive.lsl", watch=True))
+            mcp.call("aurora_controls", dict(keys=[]))
+            self.assertEqual(ex.call_args.args[0]["keys"], [])
+            mcp.call("aurora_hud_elements", dict(offset=20, screenshot=False))
+            self.assertEqual(ex.call_args.args[0]["offset"], 20)
+        with patch.object(mcp, "exchange") as ex:
+            for op, args in [("script", dict(name="Rig", source="a", watch=True, object="o")),
+                             ("controls", dict(keys=["alt"])), ("controls", dict(keys=["up"], duration_ms=5001)),
+                             ("controls", dict(keys=["left", "left"])), ("dependencies", dict(directory="../outside"))]:
+                with self.assertRaises(ValueError):
+                    mcp.call("aurora_" + op, args)
+            ex.assert_not_called()
+
     def test_file_batch_checks_inputs_and_stops_on_compile_failure(self):
         scripts = [{"name": "Sky_Fire", "path": "effects/Sky_Fire.lsl", "item": "old"},
                    {"name": "Next", "path": "Next.lsl", "object": "other"}, {"name": "Last", "source": "code"}]

@@ -2,13 +2,16 @@
 //! calls may write, checks permissions at dispatch and owns the upload budget.
 mod activity;
 mod capture;
+mod controls;
 mod creator;
-mod folder;
+pub(super) mod folder;
 mod hud;
 mod install;
 mod interact;
 mod interactive;
+mod inventory_script;
 mod journal;
+mod manifest;
 mod materials;
 mod objects;
 mod operations;
@@ -42,6 +45,30 @@ enum Action {
     Connect,
     Recovery {
         job: Option<Uuid>,
+    },
+    Controls {
+        keys: Vec<String>,
+        duration_ms: u32,
+    },
+    HudElements {
+        offset: Option<usize>,
+    },
+    ImportScript {
+        path: String,
+        name: Option<String>,
+        #[serde(default)]
+        watch: bool,
+    },
+    ScriptMappings,
+    UnmapScript {
+        object: Option<Uuid>,
+        item: Uuid,
+    },
+    SaveManifest {
+        plan: Value,
+    },
+    Manifests {
+        id: Option<Uuid>,
     },
     HudScreenshot,
     HudClick {
@@ -237,6 +264,8 @@ enum Action {
         name: String,
         source: Option<String>,
         path: Option<String>,
+        #[serde(default)]
+        watch: bool,
         item: Option<Uuid>,
     },
     Burst {
@@ -261,6 +290,13 @@ impl Action {
         match self {
             Self::Connect => "connect",
             Self::Recovery { .. } => "recovery",
+            Self::Controls { .. } => "controls",
+            Self::HudElements { .. } => "hud_elements",
+            Self::ImportScript { .. } => "import_script",
+            Self::ScriptMappings => "script_mappings",
+            Self::UnmapScript { .. } => "unmap_script",
+            Self::SaveManifest { .. } => "save_manifest",
+            Self::Manifests { .. } => "manifests",
             Self::HudScreenshot => "hud_screenshot",
             Self::HudClick { .. } => "hud_click",
             Self::Status { .. } => "status",
@@ -326,6 +362,8 @@ pub(super) struct Panel {
     fps_target: u32,
     journal: journal::Journal,
     pause: bool,
+    drive: Option<controls::Drive>,
+    control_access: bool,
     hud_access: bool,
     pairing: Option<(Uuid, Instant)>,
     job: Option<Box<Job>>,
@@ -358,6 +396,8 @@ impl Default for Panel {
             fps_target: 30,
             journal: Default::default(),
             pause: false,
+            drive: None,
+            control_access: false,
             hud_access: false,
             pairing: None,
             job: None,
@@ -394,6 +434,8 @@ enum Work {
     Verify(operations::Verify),
     Confirm(install::Confirm),
     Import(Box<uploads::Import>),
+    InventoryScript(Box<inventory_script::Import>),
+    Manifest(Box<manifest::Request>),
     Script(scripts::Script),
     Search(Box<scripts::Search>),
     Object(Box<objects::Edit>),
@@ -426,6 +468,8 @@ fn code(session: Uuid) -> String {
 impl Panel {
     fn stop(&mut self) {
         self.journal.disconnect();
+        self.drive = None;
+        self.control_access = false;
         self.hud_access = false;
         self.server = None;
         self.clients.clear();
@@ -470,7 +514,23 @@ impl App {
             && self.vr_camera.is_none()
     }
 
+    pub(super) fn mcp_watch_enabled(&self, root: &str) -> bool {
+        self.mcp_ready()
+            && self.mcp.server.is_some()
+            && self.mcp.agent == self.world.agent_id
+            && !self.mcp.clients.is_empty()
+            && !root.is_empty()
+            && self.mcp.root.trim() == root
+            && !self.world.rlva.has("showinv")
+            && !self.world.rlva.has("viewscript")
+    }
+
+    pub(super) fn mcp_watch_editable(&self, object: Uuid) -> bool {
+        self.mcp.job.is_none() && self.mcp.run.is_none() && (object.is_nil() || objects::editable(self, object).is_ok())
+    }
+
     fn mcp_stop(&mut self) {
+        self.script_watch.stop_mcp();
         self.mcp_interrupt_builds();
         self.mcp_finish_run(Some("cancelled".into()));
         if let Some(mut job) = self.mcp.job.take() {
@@ -553,6 +613,8 @@ impl App {
                 Work::Import(task) => task.poll(self, &mut remaining),
                 Work::Object(edit) => edit.poll(self, job.session),
                 Work::Creator(change) => change.poll(self),
+                Work::InventoryScript(import) => import.poll(self),
+                Work::Manifest(request) => request.poll(self),
                 Work::Script(script) => script.poll(self),
                 Work::Search(search) => search.poll(self),
                 Work::Capture(photo) => photo.poll(self),
@@ -660,6 +722,7 @@ impl App {
                     "active_build":self.mcp.live.get(&session).filter(|_|ready && !self.world.rlva.has("showinv")).map(reports::Report::brief),
                     "limit":self.mcp.limit, "remaining":self.mcp.remaining, "uploads":!folder.is_empty(),
                     "remembered":self.mcp.journal.trusted(session),"background_fps_target":self.mcp.fps_target,"hud_access":self.mcp.hud_access,
+                "control_access": self.mcp.control_access,
                     "import_folder":(!folder.is_empty()).then_some(folder),
                     "position":ready.then(|| self.world.agent.position.to_array())
                 }),
@@ -691,12 +754,37 @@ impl App {
             );
             return;
         }
+        if busy && matches!(&action, Action::Controls { keys, .. } if keys.is_empty()) {
+            let result = controls::release(self, session).unwrap_or_else(|reason| error(&reason));
+            self.mcp_answer(reply, result);
+            return;
+        }
         if !ready || busy || (self.mcp.preview.is_some() && matches!(action, Action::Screenshot { .. } | Action::Burst { .. })) {
             let mut result = error(if ready { "busy" } else { "not_ready_or_restricted" });
             if ready && self.mcp.live.contains_key(&session) {
                 let activity = activity::Entry::begin(self, &action, session);
                 self.mcp.record(session, &activity, &mut result);
             }
+            self.mcp_answer(reply, result);
+            return;
+        }
+        if matches!(action, Action::ScriptMappings | Action::UnmapScript { .. }) {
+            let activity = activity::Entry::begin(self, &action, session);
+            let mut result = if self.world.rlva.has("showinv") || self.world.rlva.has("viewscript") {
+                error("restricted")
+            } else if let Action::UnmapScript { object, item } = action {
+                if self.script_watch.unmap_mcp(aurora_net::scripts::ScriptTarget {
+                    object: object.unwrap_or_default(),
+                    item,
+                }) {
+                    json!({"ok":true, "item":item})
+                } else {
+                    error("unknown_script_mapping")
+                }
+            } else {
+                json!({"ok":true,"mappings":self.script_watch.mcp_status()})
+            };
+            self.mcp.record(session, &activity, &mut result);
             self.mcp_answer(reply, result);
             return;
         }
@@ -756,6 +844,11 @@ impl App {
         let method = action.label();
         let activity = activity::Entry::begin(self, &action, session);
         let work = match action {
+            Action::SaveManifest { plan } => Work::Manifest(Box::new(manifest::Request::save(plan))),
+            Action::Manifests { id } => Work::Manifest(Box::new(manifest::Request::read(id))),
+            Action::ImportScript { path, name, watch } => {
+                Work::InventoryScript(Box::new(inventory_script::Import::new(self, path, name, watch)))
+            }
             Action::PutContent { .. }
             | Action::ReadNotecard { .. }
             | Action::WriteNotecard { .. }
@@ -796,7 +889,8 @@ impl App {
                 source,
                 path,
                 item,
-            } => Work::Script(scripts::Script::input(self, object, name, source, path, item)),
+                watch,
+            } => Work::Script(scripts::Script::input(self, object, name, source, path, item, watch)),
             Action::Burst {
                 count,
                 interval_ms,

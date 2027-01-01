@@ -45,6 +45,7 @@ pub(crate) use syntax::{Highlighter as ImportHighlighter, highlight as highlight
 
 pub enum Action {
     Debug,
+    Unmap(ScriptTarget),
     /// Rename only the inventory/task item metadata, never the source text.
     Rename {
         target: ScriptTarget,
@@ -91,6 +92,7 @@ struct PendingSave {
 
 pub struct Editor {
     pub target: ScriptTarget,
+    pub(crate) watch: Option<FileWatch>,
     /// Inventory list that opened this editor, if any.
     pub(crate) inventory_owner: Option<egui::Id>,
     pub name: String,
@@ -133,7 +135,52 @@ pub struct Editor {
     processing: Option<preprocessor::Job>,
 }
 
+pub(crate) struct FileWatch {
+    pub file: String,
+    pub status: String,
+    pub warning: bool,
+}
+
 impl Editor {
+    /// A local file never displaces an edit, pending load or external editor.
+    pub(crate) fn accepts_file_update(&self) -> bool {
+        self.can_compile()
+            && !self.dirty()
+            && !self.closed
+            && !self.close_prompt
+            && self.processing.is_none()
+            && self.requested_running.is_none()
+            && self.experience.selected.unwrap_or_default().is_nil()
+            && self.tools.file_job.is_none()
+            && self.tools.incoming.is_none()
+            && self.tools.external.is_none()
+            && !self.tools.external_starting
+    }
+
+    /// Record the exact source submitted by a mapped save. Its reply follows
+    /// the editor's normal diagnostics, dirty-buffer and running-state rules.
+    pub(crate) fn begin_file_update(&mut self, request: Uuid, source: &str, output: Option<&ImportOutput>, options: ScriptOptions) {
+        self.source = source.to_owned();
+        self.tools.reset_history = true;
+        self.tools.has_processed = output.is_some();
+        self.tools.diagnostics_processed = output.is_some();
+        self.tools.processed_source = output.map_or(source, ImportOutput::source).to_owned();
+        self.tools.origins = output.map(|o| o.0.origins.clone()).unwrap_or_default();
+        self.tools.error_in_source.clear();
+        self.errors.clear();
+        self.compile = options.compile;
+        self.saving = Some(PendingSave {
+            request,
+            source: self.source.clone(),
+            compile: options.compile,
+            experience: self.experience.selected,
+            running: options.running,
+            recovery: self.compile_failed || self.recovery_in_flight.is_some(),
+            run_intent_revision: self.run_intent_revision,
+        });
+        self.status = aurora_i18n::tr!("script-saving").into();
+    }
+
     /// SLua source: Lua colors, words and help.
     fn lua(&self) -> bool {
         self.compile == CompileTarget::Luau
@@ -478,6 +525,7 @@ impl Editors {
         self.documents.retain(|e| e.dirty() || e.saving.is_some());
         for e in &mut self.documents {
             e.colors.cancel(&mut e.source);
+            e.watch = None;
             e.loading = None;
             e.experience.loading = None;
             e.saving = None;
@@ -768,6 +816,7 @@ impl Editors {
         let request = can_read.then(Uuid::new_v4);
         self.documents.push(Editor {
             target,
+            watch: None,
             inventory_owner: None,
             name,
             source: String::new(),
@@ -1279,6 +1328,48 @@ impl Editors {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_files_wait_for_clean_editors_and_follow_the_normal_save_reply() {
+        let mut editors = Editors::default();
+        let target = ScriptTarget {
+            object: Uuid::nil(),
+            item: Uuid::new_v4(),
+        };
+        let load = editors.open(target, "sample".into(), true, true, 0).unwrap();
+        assert!(!editors.documents[0].accepts_file_update());
+        editors.loaded(load, target, Ok("initial".into()));
+        let e = &mut editors.documents[0];
+        assert!(e.accepts_file_update());
+        e.source.push('!');
+        assert!(!e.accepts_file_update());
+        e.source.pop();
+        let request = Uuid::new_v4();
+        let options = ScriptOptions {
+            compile: CompileTarget::Lsl2,
+            running: false,
+            experience: Uuid::nil(),
+        };
+        e.begin_file_update(request, "file on disk", None, options);
+        assert!(!e.accepts_file_update());
+        assert_eq!(e.source, "file on disk");
+        // A later keystroke is never marked saved by the file's reply.
+        e.source.push('!');
+        let result = Ok(ScriptSaved {
+            asset: Uuid::new_v4(),
+            compiled: true,
+            checked: true,
+            errors: vec![],
+        });
+        assert!(!editors.saved(Uuid::new_v4(), target, &result));
+        assert!(editors.saved(request, target, &result));
+        let e = &editors.documents[0];
+        assert_eq!(e.baseline, "file on disk");
+        assert_eq!(e.baseline_compile, CompileTarget::Lsl2);
+        assert_eq!(e.source, "file on disk!");
+        assert!(e.dirty());
+        assert!(!e.accepts_file_update());
+    }
 
     fn window(target: ScriptTarget) -> String {
         format!("script_editor_{}_{}", target.object, target.item)

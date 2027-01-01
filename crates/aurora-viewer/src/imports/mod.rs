@@ -1361,22 +1361,35 @@ impl Imports {
         })
     }
     pub fn busy(&self) -> bool {
+        self.asset_busy() || self.scripts.busy()
+    }
+
+    pub(crate) fn asset_busy(&self) -> bool {
         self.pending_confirmed.is_some() || self.current.is_some() || !self.queue.is_empty() || self.folders.busy()
     }
     /// How far the upload is: the rows gone through, sent or refused, and
     /// the rows it took. A row leaves the queue as soon as it is in
     /// (`poll`), so those still to go are counted, never those sent.
     pub fn upload_progress(&self) -> (usize, usize) {
+        let (script_done, script_all) = self.scripts.progress();
+        if self.scripts.busy() && !self.asset_busy() {
+            return (self.batch + script_done, self.batch + script_all);
+        }
         if self.current.is_none() && self.queue.is_empty() {
             // its folders are made first: nothing has left yet
             let takes = |confirmed: &automatic::Confirmed| self.entries.iter().filter(|e| confirmed.takes(e)).count();
-            return (0, self.pending_confirmed.as_ref().map_or(0, takes));
+            return (
+                0,
+                self.pending_confirmed.as_ref().map_or(0, |c| {
+                    takes(c) + if c.includes_scripts() { self.scripts.selected().count() } else { 0 }
+                }),
+            );
         }
         // (a local preview read again meanwhile is no row of the upload)
         let left = |e: &&Entry| !e.reloading && matches!(e.status, Status::Preparing | Status::Uploading);
         let left = self.entries.iter().filter(left).count();
         let all = self.batch.max(left);
-        (all - left, all)
+        (all - left, all + if self.scripts.busy() { script_all } else { 0 })
     }
     pub fn open(&mut self, choice: Choice) {
         self.open = true;
@@ -1419,6 +1432,9 @@ impl Imports {
     /// they used to have a category of their own); a row's Try it on twin
     /// is never listed (`try_on`).
     pub fn visible_indices(&self) -> Vec<usize> {
+        if self.type_filters == [false; 5] {
+            return Vec::new();
+        }
         self.entries
             .iter()
             .enumerate()
@@ -1447,11 +1463,25 @@ impl Imports {
         self.in_queue(entry) && !entry.local
     }
 
+    pub(crate) fn scripts_visible(&self) -> bool {
+        self.choice == Choice::Bulk && self.type_filters.iter().all(|v| *v == self.type_filters[0])
+    }
+
     pub fn reconcile_active(&mut self) {
+        if self.scripts.drafts.is_empty() && self.type_filters == [false; 5] {
+            self.type_filters = [true; 5];
+        }
+        let can_show_scripts = self.scripts_visible() && !self.scripts.drafts.is_empty();
+        self.scripts.focused &= can_show_scripts;
+        if self.scripts.focused {
+            self.active = None;
+            return;
+        }
         let rows = self.visible_indices();
         if self.active.is_none_or(|id| !rows.iter().any(|&i| self.entries[i].id == id)) {
             self.active = rows.first().map(|&i| self.entries[i].id);
         }
+        self.scripts.focused = can_show_scripts && self.active.is_none();
     }
     pub fn options(&self, entry: &Entry) -> import_texture::Options {
         let mut options = entry.options;
@@ -1581,7 +1611,8 @@ impl Imports {
         if self.busy() {
             return;
         }
-        if !self.folder_plan_ready(world) {
+        let include_scripts = self.choice == Choice::Bulk && self.only.is_none();
+        if (include_scripts && !self.scripts.selection_valid(&world.inventory)) || !self.folder_plan_ready(world) {
             self.message = aurora_i18n::tr!("import-invalid-request").into();
             return;
         }
@@ -1702,12 +1733,16 @@ impl Imports {
                 }
             }
         }
+        if include_scripts {
+            self.scripts.start();
+        }
         self.check = stored::Check::Due;
         self.confirm = false;
         self.spent = 0;
         self.message.clear();
     }
     pub fn cancel_remaining(&mut self) {
+        self.scripts.cancel_remaining();
         self.pending_confirmed = None;
         self.folders.cancel();
         self.queue.clear();

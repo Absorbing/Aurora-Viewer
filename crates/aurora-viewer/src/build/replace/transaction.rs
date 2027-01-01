@@ -16,6 +16,8 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+mod audit;
+
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Each ObjectLink block count fits one byte. New children are inserted
@@ -43,6 +45,7 @@ pub enum Stage {
     Verify,
     Physics,
     Retire,
+    Audit,
     RestoreScripts,
     Cleanup,
     RecoverStop,
@@ -72,7 +75,7 @@ impl Stage {
             Self::Delink => aurora_i18n::tr!("replace-stage-unlink"),
             Self::Transform => aurora_i18n::tr!("replace-stage-transform"),
             Self::Link => aurora_i18n::tr!("replace-stage-link"),
-            Self::Verify | Self::Physics | Self::Retire => aurora_i18n::tr!("replace-stage-verify"),
+            Self::Verify | Self::Physics | Self::Retire | Self::Audit => aurora_i18n::tr!("replace-stage-verify"),
             Self::RestoreScripts => aurora_i18n::tr!("replace-stage-restore"),
             Self::Cleanup => aurora_i18n::tr!("replace-stage-cleanup"),
             Self::RecoverStop
@@ -95,7 +98,7 @@ impl Stage {
             Self::Delink => 0.45,
             Self::Transform => 0.55,
             Self::Link => 0.65,
-            Self::Verify | Self::Physics | Self::Retire => 0.8,
+            Self::Verify | Self::Physics | Self::Retire | Self::Audit => 0.8,
             Self::RestoreScripts => 0.9,
             Self::Cleanup => 0.96,
             Self::Done => 1.0,
@@ -122,6 +125,7 @@ pub struct Job {
     /// checks. Hold before touching any scripts until appearance is verified.
     pub(crate) mcp_tolerance: Option<f32>,
     pub(crate) approved: bool,
+    audit: audit::Audit,
     pub number: usize,
     pub target: Uuid,
     pub source: Uuid,
@@ -243,6 +247,7 @@ impl Job {
             stage: Stage::Read,
             mcp_tolerance: None,
             approved: false,
+            audit: audit::Audit::default(),
             number: draft.number,
             target: draft.target,
             source: replacement.id,
@@ -647,6 +652,9 @@ impl Job {
                 if self.scripts.len() > 1024 {
                     return Err(aurora_i18n::tr!("replace-too-much-content").into());
                 }
+                if self.mcp_tolerance.is_some() {
+                    self.capture_audit(tool)?;
+                }
                 Ok(Some(Stage::ReadScripts))
             }
             Stage::ReadScripts => {
@@ -791,6 +799,10 @@ impl Job {
                     && let Some(item) = inv.items.iter().find(|i| {
                         i.name == original.name
                             && i.asset_type == original.asset_type
+                            && (self.mcp_tolerance.is_none()
+                                || (i.owner_id == original.owner_id
+                                    && i.creator_id == original.creator_id
+                                    && i.asset_id == original.asset_id))
                             && !self.destination_before.contains(&i.item_id)
                             && !self.copied.contains(&i.item_id)
                     })
@@ -823,6 +835,7 @@ impl Job {
                 Ok(None)
             }
             Stage::RecoverStop => {
+                self.skip_missing_copies(tool);
                 if first {
                     for script in &mut self.scripts {
                         if script.running {
@@ -994,11 +1007,12 @@ impl Job {
                         updates: vec![self.retired.update()],
                     });
                 }
-                Ok(self.retired.matches(world).then_some(Stage::RestoreScripts))
+                Ok(self.retired.matches(world).then(|| self.before_resume()))
             }
+            Stage::Audit => self.audit_linkset(tool, world, first),
             Stage::RecoverContents => {
                 if self.staged.is_empty() && self.copied.is_empty() {
-                    return Ok(Some(Stage::RestoreScripts));
+                    return Ok(Some(self.before_resume()));
                 }
                 if first {
                     if let Some(inv) = tool.contents.objects.get_mut(&self.source) {
@@ -1009,12 +1023,14 @@ impl Job {
                 }
                 if let Some(inv) = tool.contents.objects.get(&self.source).filter(|i| !i.loading) {
                     // A copy may have succeeded while its acknowledgement was lost.
-                    // Protect every pre-existing item; match only submitted names.
+                    // An agent must never remove a same-named item that someone
+                    // else added. Unknown IDs stay for the recovery audit.
                     let added: Vec<_> = inv
                         .items
                         .iter()
                         .filter(|item| {
                             !self.destination_before.contains(&item.item_id)
+                                && (self.mcp_tolerance.is_none() || self.copied.contains(&item.item_id))
                                 && self
                                     .staged
                                     .iter()
@@ -1023,7 +1039,7 @@ impl Job {
                         .map(|item| item.item_id)
                         .collect();
                     if added.is_empty() {
-                        return Ok(Some(Stage::RestoreScripts));
+                        return Ok(Some(self.before_resume()));
                     }
                     for item_id in added {
                         tool.send(BuildCmd::RemoveTaskInventory {
@@ -1050,6 +1066,10 @@ impl Job {
                     return Ok(None);
                 }
                 if self.recovering {
+                    if self.audit.untracked_items {
+                        return Err(aurora_i18n::tr!("replace-changed").into());
+                    }
+                    self.audit.restored = true;
                     self.message = if self.mutated {
                         aurora_i18n::tr!("replace-restored-after-error", reason = self.failure.clone().unwrap_or_default())
                     } else {

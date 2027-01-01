@@ -10,7 +10,7 @@ use glam::{Quat, Vec3};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -26,7 +26,15 @@ pub(super) struct Plan {
     #[serde(default)]
     tolerance_mm: super::operations::Tolerance,
     folder: Option<Folder>,
+    #[serde(default)]
+    assets: Vec<Dependency>,
     packages: Vec<Package>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Dependency {
+    key: String,
+    spec: Spec,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,14 +59,16 @@ struct Package {
 #[serde(deny_unknown_fields)]
 struct Face {
     face: u8,
-    item: Uuid,
+    item: Option<Uuid>,
+    asset: Option<String>,
     kind: Surface,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Script {
     name: String,
-    source: String,
+    source: Option<String>,
+    path: Option<String>,
     setup_ms: Option<u64>,
 }
 #[derive(Debug, Deserialize)]
@@ -69,6 +79,7 @@ struct Cleanup {
 }
 
 enum Task {
+    Dependency(String, Box<Spec>),
     Upload(Box<Spec>),
     Rez,
     Confirm,
@@ -86,6 +97,8 @@ enum Task {
 }
 
 pub(super) struct Run {
+    pending_asset: Option<String>,
+    resolved: HashMap<String, Uuid>,
     checkpoint: Option<(super::recovery::Save, Action)>,
     pub session: Uuid,
     pub region: Option<(u32, u32)>,
@@ -99,7 +112,7 @@ pub(super) struct Run {
 }
 
 impl Plan {
-    fn validate(&self) -> Result<(), String> {
+    pub(super) fn validate(&self) -> Result<(), String> {
         if !valid_name(&self.name)
             || !(1..=64).contains(&self.packages.len())
             || self.max_cost < 0
@@ -107,6 +120,17 @@ impl Plan {
         {
             return Err("invalid_plan_name_size_folder_or_limit".into());
         }
+        use crate::imports::mcp::Asset;
+        let mut assets = HashMap::new();
+        if self.assets.len() > 128
+            || self
+                .assets
+                .iter()
+                .any(|dep| !valid_name(&dep.key) || dep.spec.is_mesh() || assets.insert(dep.key.as_str(), dep.spec.kind()).is_some())
+        {
+            return Err("invalid_or_duplicate_dependency".into());
+        }
+        let mut used = HashSet::new();
         let mut roots = HashSet::new();
         for p in &self.packages {
             if !valid_name(&p.name)
@@ -130,13 +154,32 @@ impl Plan {
             {
                 return Err("invalid_package_source_or_geometry".into());
             }
+            let mut slots = HashSet::new();
+            for f in &p.faces {
+                let kind = match f.kind {
+                    Surface::Texture => Asset::Texture,
+                    Surface::Material => Asset::Material,
+                };
+                if !slots.insert((f.face, kind as u8)) {
+                    return Err("duplicate_face_layer".into());
+                }
+                match (&f.item, &f.asset) {
+                    (Some(id), None) if !id.is_nil() => (),
+                    (None, Some(key)) if assets.get(key.as_str()) == Some(&kind) => {
+                        used.insert(key);
+                    }
+                    _ => return Err("missing_or_mismatched_face_dependency".into()),
+                }
+            }
             let mut names = HashSet::new();
             for s in &p.scripts {
                 if !valid_name(&s.name)
                     || !names.insert(&s.name)
-                    || s.source.trim().is_empty()
-                    || s.source.contains('\0')
-                    || s.source.len() > aurora_net::scripts::MAX_SOURCE
+                    || s.path.is_some() == s.source.is_some()
+                    || s.path.as_ref().is_some_and(|path| !super::folder::valid_script_path(path))
+                    || s.source
+                        .as_ref()
+                        .is_some_and(|text| text.trim().is_empty() || text.contains('\0') || text.len() > aurora_net::scripts::MAX_SOURCE)
                     || s.setup_ms.is_some_and(|n| !(500..=60000).contains(&n))
                 {
                     return Err("invalid_package_script".into());
@@ -148,6 +191,9 @@ impl Plan {
             {
                 return Err("invalid_cleanup_identity".into());
             }
+        }
+        if used.len() != assets.len() {
+            return Err("unused_dependency".into());
         }
         Ok(())
     }
@@ -167,7 +213,8 @@ impl Plan {
                     return Err("expected_world_root".into());
                 }
             }
-            if p.mesh.is_some() && app.mcp.root.trim().is_empty() {
+            if (p.mesh.is_some() || !self.assets.is_empty() || p.scripts.iter().any(|s| s.path.is_some())) && app.mcp.root.trim().is_empty()
+            {
                 return Err("set_import_folder".into());
             }
             if let Some(id) = p.item {
@@ -178,7 +225,7 @@ impl Plan {
             }
             if p.sort
                 .iter()
-                .chain(p.faces.iter().map(|f| &f.item))
+                .chain(p.faces.iter().filter_map(|f| f.item.as_ref()))
                 .any(|id| !app.world.inventory.items.contains_key(id))
             {
                 return Err("unknown_package_item".into());
@@ -198,8 +245,14 @@ impl Plan {
             },
         );
         report.tolerance_mm = Some(self.tolerance_mm);
+        let mut assets: HashMap<_, _> = self.assets.into_iter().map(|d| (d.key, d.spec)).collect();
         for (i, p) in self.packages.into_iter().enumerate() {
             let mut add = |task| queue.push_back((i, task));
+            for key in p.faces.iter().filter_map(|f| f.asset.as_ref()) {
+                if let Some(spec) = assets.remove(key) {
+                    add(Task::Dependency(key.clone(), Box::new(spec)));
+                }
+            }
             if let Some(mesh) = p.mesh {
                 add(Task::Upload(Box::new(mesh)))
             }
@@ -239,6 +292,8 @@ impl Plan {
         }
         queue.push_back((report.packages.len() - 1, Task::Final));
         Ok(Run {
+            pending_asset: None,
+            resolved: HashMap::new(),
             checkpoint: None,
             session,
             region: app.world.main_origin(),
@@ -282,6 +337,13 @@ impl Run {
         let obj = || row.object.ok_or("missing_object");
         let item = || row.item.ok_or("missing_item");
         let action = match task {
+            Task::Dependency(key, spec) => {
+                self.pending_asset = Some(key);
+                Action::Upload {
+                    spec: *spec,
+                    max_cost: Some(self.cap),
+                }
+            }
             Task::Upload(spec) => Action::Upload {
                 spec: *spec,
                 max_cost: Some(self.cap),
@@ -303,7 +365,10 @@ impl Run {
             },
             Task::Apply(f) => Action::Apply {
                 object: obj()?,
-                item: f.item,
+                item: f
+                    .item
+                    .or_else(|| self.resolved.get(f.asset.as_ref()?).copied())
+                    .ok_or("unresolved_face_dependency")?,
                 face: f.face,
                 kind: f.kind,
             },
@@ -312,8 +377,9 @@ impl Run {
                 Action::Script {
                     object: obj()?,
                     name: s.name,
-                    source: Some(s.source),
-                    path: None,
+                    source: s.source,
+                    path: s.path,
+                    watch: false,
                     item: None,
                 }
             }
@@ -376,7 +442,8 @@ impl Run {
             self.report.job,
             serde_json::json!({
                 "kind":"install","phase":self.report.phase,"status":"pending_check_world","index":i,
-                "packages":self.report.packages,"remaining_limit":self.cap,"tolerance_mm":self.report.tolerance_mm
+                "packages":self.report.packages,"remaining_limit":self.cap,"tolerance_mm":self.report.tolerance_mm,
+                "pending_asset":self.pending_asset
             }),
         )?;
         self.checkpoint = Some((save, action));
@@ -389,7 +456,7 @@ impl Run {
         if method == "upload" {
             let held = result["reserved"].as_i64().unwrap_or(0) as i32;
             self.cap = self.cap.saturating_sub(held);
-            r.reserved = held;
+            r.reserved = r.reserved.saturating_add(held);
             if let Some(items) = result["items"].as_array() {
                 r.items.extend(items.iter().filter_map(|it| uuid(it).ok()));
             }
@@ -428,7 +495,13 @@ impl Run {
         }
         match method {
             "upload" => {
-                r.item = Some(uuid(&result["item"])?);
+                let item = uuid(&result["item"])?;
+                if let Some(key) = self.pending_asset.take() {
+                    r.assets.insert(key.clone(), item);
+                    self.resolved.insert(key, item);
+                } else {
+                    r.item = Some(item);
+                }
             }
             "rez" => r.object = Some(uuid(&result["object"])?),
             "script" => {
@@ -607,7 +680,8 @@ impl App {
                 let steps = [
                     Task::Insert(Script {
                         name: "New Script".into(),
-                        source: "default { state_entry() { } }".into(),
+                        source: Some("default { state_entry() { } }".into()),
+                        path: None,
                         setup_ms: None,
                     }),
                     Task::Demo(|object, _, _| Action::Inspect { object }),
@@ -645,6 +719,29 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_asset_keys_and_file_scripts_are_validated_before_dispatch() {
+        let mut plan = json!({"name":"RC40","assets":[{"key":"paint","spec":{"kind":"material","path":"paint.gltf"}}],
+            "packages":[{"name":"Cab","object":Uuid::new_v4(),"position":[1,2,3],
+            "faces":[{"face":0,"kind":"material","asset":"paint"},{"face":1,"kind":"material","asset":"paint"}],
+            "scripts":[{"name":"Drive","path":"scripts/Drive.lsl"}]}]});
+        let valid = |v: &Value| serde_json::from_value::<Plan>(v.clone()).is_ok_and(|p| p.validate().is_ok());
+        assert!(valid(&plan));
+        for (pointer, bad) in [
+            ("/assets/0/spec/kind", json!("texture")),
+            ("/assets/0/key", json!("unused")),
+            ("/packages/0/faces/0/asset", json!("unknown")),
+            ("/packages/0/faces/0/face", json!(1)),
+            ("/packages/0/scripts/0/path", json!("../Drive.lsl")),
+        ] {
+            let mut v = plan.clone();
+            *v.pointer_mut(pointer).unwrap() = bad;
+            assert!(!valid(&v), "{pointer}");
+        }
+        plan["packages"][0]["scripts"][0]["source"] = json!("extra source");
+        assert!(!valid(&plan));
+    }
+
     #[test]
     fn plan_requires_one_source_and_explicit_cleanup_identity() {
         let obj = Uuid::new_v4();

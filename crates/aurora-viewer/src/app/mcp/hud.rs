@@ -2,8 +2,10 @@
 //! touch is picked against the wearer's visible meshes, never OS input.
 use super::{App, Step, Work, objects};
 use crate::interaction;
-use aurora_net::NetCommand;
+use aurora_net::{NetCommand, TouchSurface};
+use aurora_render::HudView;
 use base64::Engine;
+use glam::{Mat3, Quat, Vec3};
 use image::ImageEncoder;
 use serde_json::{Value, json};
 use std::sync::mpsc;
@@ -75,23 +77,39 @@ impl App {
     }
 }
 
-pub(super) fn click(app: &mut App, x: f32, y: f32, expected: Option<Uuid>, dry: bool) -> Result<Step, String> {
+fn hud_size(app: &App) -> Result<[f32; 2], String> {
     if !app.mcp.hud_access {
         return Err("enable_hud_access_in_mcp_session".into());
     }
-    if !app.huds_shown()
-        || app.world.rlva_drops_picks()
-        || app.interactions.held.is_some()
-        || !(0.0..1.0).contains(&x)
-        || !(0.0..1.0).contains(&y)
-    {
-        return Err("hud_unavailable_or_invalid_point".into());
+    if !app.huds_shown() || app.scene_paused() || app.world.rlva_drops_picks() {
+        return Err("hud_view_unavailable".into());
     }
     let size = app.gfx.as_ref().ok_or("no_window")?.window.inner_size();
-    let pixel = (size.width as f32 * x, size.height as f32 * y);
+    let extent = [size.width as f32, size.height as f32];
+    if size.width == 0 || size.height == 0 || app.scene.lists.hud_view.is_some_and(|v| [v.width, v.height] != extent) {
+        return Err("hud_view_not_ready".into());
+    }
+    Ok(extent)
+}
+
+/// Discovery and clicks use the same hit test, including transparent
+/// buttons, overlapping attachments, the target guard and touch policy.
+fn pick(
+    app: &App,
+    [width, height]: [f32; 2],
+    [x, y]: [f32; 2],
+    expected: Option<Uuid>,
+) -> Result<(usize, Uuid, TouchSurface), &'static str> {
+    if app.interactions.held.is_some() || !(0.0..1.0).contains(&x) || !(0.0..1.0).contains(&y) {
+        return Err("hud_unavailable_or_invalid_point");
+    }
+    let pixel = (width * x, height * y);
     let w = &app.world;
     let (idx, point, ray) = app.scene.hud_click_pick(w, pixel).ok_or("no_hud_at_point")?;
     let part = w.objects.get(idx).ok_or("missing_hud")?;
+    if expected.is_some_and(|e| e != part.full_id) {
+        return Err("hud_target_changed");
+    }
     let target = interaction::target(w, idx, &app.interactions.props).ok_or("no_hud_action")?;
     if !interaction::hud_takes_press(&target)
         || !matches!(target.action, interaction::Action::Touch | interaction::Action::Grab)
@@ -99,20 +117,23 @@ pub(super) fn click(app: &mut App, x: f32, y: f32, expected: Option<Uuid>, dry: 
         || !w.rlva_can_touch(part.key.region, part.key.local_id)
         || !w.rlva_can_interact_at(idx, Some(point))
     {
-        return Err("hud_touch_denied".into());
-    }
-    let id = part.full_id;
-    if expected.is_some_and(|e| e != id) {
-        return Err("hud_target_changed".into());
+        return Err("hud_touch_denied");
     }
     let surface = app.scene.left_touch_surface(w, idx, ray).ok_or("hud_surface_not_ready")?;
-    let result = json!({"ok":true,"object":id,"root":target.root,"face":surface.face,
+    Ok((idx, target.root, surface))
+}
+
+pub(super) fn click(app: &mut App, x: f32, y: f32, expected: Option<Uuid>, dry: bool) -> Result<Step, String> {
+    let (idx, root_id, surface) = pick(app, hud_size(app)?, [x, y], expected)?;
+    let w = &app.world;
+    let part = w.objects.get(idx).ok_or("missing_hud")?;
+    let result = json!({"ok":true,"object":part.full_id,"root":root_id,"face":surface.face,
         "uv":surface.uv.to_array(),"st":surface.st.to_array(),"submitted":!dry});
     if !dry {
         if objects::locked(app, idx) {
             return Err("user_editing_linkset".into());
         }
-        let root = w.objects.index_of_uuid(&target.root).ok_or("missing_hud")?;
+        let root = w.objects.index_of_uuid(&root_id).ok_or("missing_hud")?;
         let now = std::time::Instant::now();
         let (pos, rot, _) = crate::scene::Scene::object_transform(w, root, now, 0).ok_or("hud_not_ready")?;
         let (clicked, _, _) = crate::scene::Scene::object_transform(w, idx, now, 0).ok_or("hud_not_ready")?;
@@ -133,4 +154,146 @@ pub(super) fn click(app: &mut App, x: f32, y: f32, expected: Option<Uuid>, dry: 
         app.send(release);
     }
     Ok(Step::Finish(result))
+}
+
+/// Project a single link's oriented box. The renderer's HUD projection is
+/// orthographic. Its Y and Z axes map to screen left and up respectively.
+fn screen_rect(view: HudView, center: Vec3, size: Vec3, rotation: Quat) -> Option<[f32; 4]> {
+    let axes = Mat3::from_quat(rotation);
+    let half = (axes.x_axis.abs() * size.x + axes.y_axis.abs() * size.y + axes.z_axis.abs() * size.z) * 0.5;
+    let [left, top] = view.pixel(center + half);
+    let [right, bottom] = view.pixel(center - half);
+    if ![left, top, right, bottom].iter().all(|p| p.is_finite()) {
+        return None;
+    }
+    let l = (left / view.width).max(0.0);
+    let t = (top / view.height).max(0.0);
+    let r = (right / view.width).min(1.0);
+    let b = (bottom / view.height).min(1.0);
+    (l < r && t < b).then_some([l, t, r, b])
+}
+
+fn probes([l, t, r, b]: [f32; 4]) -> [[f32; 2]; 5] {
+    let x = (l + r) * 0.5;
+    let y = (t + b) * 0.5;
+    let dx = (r - l) * 0.25;
+    let dy = (b - t) * 0.25;
+    [[x, y], [x - dx, y - dy], [x + dx, y - dy], [x - dx, y + dy], [x + dx, y + dy]]
+}
+
+pub(super) fn elements(app: &App, offset: Option<usize>) -> Result<Step, String> {
+    const PAGE: usize = 20;
+    let extent = hud_size(app)?;
+    let w = &app.world;
+    let offset = offset.unwrap_or(0);
+    let mut results = Vec::new();
+    let mut next = None;
+    if let Some(view) = app.scene.lists.hud_view {
+        let own = w.objects.index_of_uuid(&w.agent_id).ok_or("hud_avatar_not_ready")?;
+        let avatar = w.objects.get(own).ok_or("hud_avatar_not_ready")?;
+        let now = std::time::Instant::now();
+        // Visit only this avatar's HUD linksets. Do the more expensive
+        // picking on a bounded page, never across the whole scene.
+        let parts = w
+            .objects
+            .children_of(&avatar.key)
+            .iter()
+            .copied()
+            .filter(|&i| w.hud_root(i) == Some(i))
+            .flat_map(|root| crate::build::family(w, root))
+            .filter_map(|i| {
+                let gpu = app.scene.gpu.get(i)?;
+                if !gpu.hud
+                    || gpu.owner_avatar != Some(own)
+                    || gpu.geom.is_none()
+                    || gpu.hidden
+                    || gpu.unseen
+                    || gpu.rlva_hidden
+                    || w.concealed(i)
+                    || w.hud_put_away(i)
+                    || w.rlva_locked_attachment(i)
+                {
+                    return None;
+                }
+                let part = w.objects.get(i)?;
+                if part.full_id.is_nil() || !w.rlva_can_touch(part.key.region, part.key.local_id) {
+                    return None;
+                }
+                let root = w.objects.get(w.hud_root(i)?)?;
+                let button = interaction::target(w, i, &app.interactions.props).is_some_and(|t| {
+                    interaction::hud_takes_press(&t) && matches!(t.action, interaction::Action::Touch | interaction::Action::Grab)
+                });
+                if !button && gpu.faces.iter().all(|f| f.pass == crate::scene::Pass::Hidden) {
+                    return None;
+                }
+                let (center, size) = app.scene.click_bounds(w, i)?;
+                let (_, rot, _) = crate::scene::Scene::object_transform(w, i, now, 0)?;
+                let rect = screen_rect(view, center, size, rot)?;
+                Some((i, part.full_id, root, gpu.built_faces, rect, button))
+            });
+        for (i, id, root, faces, rect, button) in parts.skip(offset).take(PAGE + 1) {
+            if results.len() == PAGE {
+                next = Some(offset + PAGE);
+                break;
+            }
+            let samples = probes(rect);
+            let editing = objects::locked(app, i);
+            let hit = if button && !editing {
+                samples.into_iter().find_map(|xy| {
+                    let (_, _, surface) = pick(app, extent, xy, Some(id)).ok()?;
+                    Some((xy, surface.face))
+                })
+            } else {
+                None
+            };
+            let root_name = objects::name(app, root.full_id).or_else(|| {
+                if w.rlva.has("showinv") {
+                    return None;
+                }
+                w.inventory.items.get(&root.attachment_item_id()?).map(|item| item.name.as_str())
+            });
+            results.push(json!({
+                "object":id,"root":root.full_id,"name":objects::name(app,id),"root_name":root_name,
+                "faces":faces,"rect":rect,"centre":samples[0],"user_editing":editing,
+                "click":hit.map(|h| h.0),"face":hit.map(|h| h.1)
+            }));
+        }
+    }
+    Ok(Step::Finish(json!({
+        "ok":true,"coordinates":"normalized_top_left","elements":results,
+        "next_offset":next,"names_untrusted":true
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hud_bounds_follow_rotation_zoom_and_reserved_area() {
+        let view = HudView::new([1024, 512], 0.5, -1.0, 1.0).in_area([0., 0., 512., 512.]);
+        let size = Vec3::new(0.125, 1.0, 0.5);
+        let rect = screen_rect(view, Vec3::ZERO, size, Quat::IDENTITY).unwrap();
+        assert_eq!(rect, [0.125, 0.375, 0.375, 0.625]);
+        let rotation = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        let rotated = screen_rect(view, Vec3::ZERO, size, rotation).unwrap();
+        for (a, b) in rotated.into_iter().zip([0.1875, 0.25, 0.3125, 0.75]) {
+            assert!((a - b).abs() < 0.00001);
+        }
+    }
+
+    #[test]
+    fn clipped_bounds_keep_probes_inside_the_view_and_skip_parked_buttons() {
+        let view = HudView::new([512, 512], 1.0, -1.0, 1.0);
+        let rect = |center| screen_rect(view, center, Vec3::splat(0.25), Quat::IDENTITY);
+        let corner = rect(Vec3::new(0., 0.5, -0.5)).unwrap();
+        assert_eq!(corner, [0.0, 0.875, 0.125, 1.0]);
+        assert_eq!(probes(corner)[0], [0.0625, 0.9375]);
+        for [x, y] in probes(corner) {
+            assert!((0.0..0.125).contains(&x) && (0.875..1.0).contains(&y));
+        }
+        assert!(rect(Vec3::Y).is_none());
+        assert!(rect(Vec3::NEG_Z).is_none());
+        assert!(rect(Vec3::NAN).is_none());
+    }
 }

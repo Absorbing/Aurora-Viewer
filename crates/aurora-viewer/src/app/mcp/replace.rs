@@ -1,6 +1,10 @@
 //! A linked mesh swap joins the viewer's guided transaction after a read-only
 //! inventory/physics preflight. Only the independent staging mesh is painted.
-use super::{Action, App, Step, materials::Readback, objects, recovery};
+use super::{
+    Action, App, Step,
+    materials::{Readback, material},
+    objects, recovery,
+};
 use crate::build::{
     self, BuildTool, SelectType,
     materials::GltfUpdate,
@@ -20,6 +24,7 @@ struct Face {
     legacy: Option<LegacyMaterial>,
     pbr: Uuid,
     over: PbrOverride,
+    override_write: bool,
 }
 fn mapping(old: usize, new: usize, requested: Option<&[u8]>) -> Result<Vec<u8>, String> {
     if old == 0 || old > 255 || new == 0 || new > 255 {
@@ -58,8 +63,12 @@ fn faces(app: &App, old: usize, new: usize, map: &[u8]) -> Result<Vec<Face>, Str
         if te.has_media() || after.faces.get(dest as usize).is_none_or(TextureFace::has_media) {
             return Err("media_face_requires_manual_review".into());
         }
-        let pbr = BuildTool::gltf_asset(w, old, i as u8).unwrap_or_default();
+        let pbr = material(&w.objects.get(old).ok_or("missing_face")?.extra.render_materials, i as u8);
         let over = BuildTool::gltf_override(w, old, i as u8);
+        if pbr.is_nil() && over != PbrOverride::default() {
+            return Err("override_without_material".into());
+        }
+        let override_write = over != PbrOverride::default() || BuildTool::gltf_override(w, new, dest) != PbrOverride::default();
         let legacy = if te.material_id.is_nil() {
             None
         } else {
@@ -80,6 +89,7 @@ fn faces(app: &App, old: usize, new: usize, map: &[u8]) -> Result<Vec<Face>, Str
             legacy,
             pbr,
             over,
+            override_write,
         });
     }
     Ok(result)
@@ -98,7 +108,7 @@ fn paint(app: &mut App, new: usize, expected: &[Face], read: &mut Readback) -> R
     let mut gltf = Vec::new();
     let mut legacy = Vec::new();
     for f in expected {
-        if !f.pbr.is_nil() || BuildTool::gltf_asset(&app.world, new, f.dest).is_some() {
+        if !f.pbr.is_nil() || !material(&o.extra.render_materials, f.dest).is_nil() || f.override_write {
             gltf.push(GltfUpdate {
                 object: new,
                 face: f.dest,
@@ -126,20 +136,42 @@ fn paint(app: &mut App, new: usize, expected: &[Face], read: &mut Readback) -> R
     Ok(())
 }
 
-fn appearance_matches(app: &App, expected: &[Face], read: &Readback) -> bool {
-    let Some(observed) = &read.observed else { return false };
-    expected.iter().all(|f| {
-        let Some((actual, pbr)) = observed.get(f.dest as usize) else {
+impl Face {
+    fn matches(&self, mut actual: TextureFace, pbr: Uuid, legacy: Option<&LegacyMaterial>, over: &PbrOverride) -> bool {
+        // A region can assign a new ID to identical legacy material data.
+        if self.legacy.is_none() != actual.material_id.is_nil() || self.legacy.as_ref() != legacy {
             return false;
-        };
-        let legacy_ok = match &f.legacy {
-            None => actual.material_id.is_nil(),
-            Some(m) => app.scene.legacy_mats.peek(&actual.material_id).as_deref() == Some(m),
-        };
-        let mut actual = *actual;
-        actual.material_id = f.te.material_id;
-        *pbr == f.pbr && actual == f.te && legacy_ok
-    })
+        }
+        actual.material_id = self.te.material_id;
+        pbr == self.pbr && actual == self.te && over == &self.over
+    }
+}
+
+fn mismatched_faces(app: &App, idx: usize, expected: &[Face], read: &Readback) -> Vec<u8> {
+    expected
+        .iter()
+        .filter_map(|f| {
+            let Some((actual, pbr)) = read.observed.as_ref().and_then(|faces| faces.get(f.dest as usize)) else {
+                return Some(f.dest);
+            };
+            let legacy = (!actual.material_id.is_nil())
+                .then(|| app.scene.legacy_mats.peek(&actual.material_id))
+                .flatten();
+            let current = BuildTool::gltf_override(&app.world, idx, f.dest);
+            if let Some(sides) = &read.overrides {
+                let received = sides
+                    .iter()
+                    .find(|(face, _)| *face == f.dest)
+                    .map(|(_, over)| over)
+                    .cloned()
+                    .unwrap_or_default();
+                if received != current {
+                    return Some(f.dest);
+                }
+            }
+            (!f.matches(*actual, *pbr, legacy.as_deref(), &current)).then_some(f.dest)
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -151,14 +183,47 @@ pub(super) struct Swap {
     staged: bool,
     sent: bool,
     relink_saved: bool,
+    postflight: bool,
+    rollback_saved: bool,
     final_answer: Option<Value>,
 }
 
 impl Swap {
-    pub fn release(&mut self, app: &mut App) {
-        if self.job.is_none() {
-            return;
+    fn postflight(&mut self, app: &mut App, new: Uuid, read: &mut Readback) -> Result<bool, &'static str> {
+        if self.expected.is_empty() {
+            return Ok(true);
         }
+        if !self.postflight {
+            // No material writes after staging. Start a fresh request for the
+            // now-linked prim, independently of the native transaction's reads.
+            read.begin(new, &[]);
+            self.postflight = true;
+        }
+        if !read.ready(app).map_err(|_| "post_relink_readback_unavailable")? {
+            return Ok(false);
+        }
+        let idx = app.world.objects.index_of_uuid(&new).ok_or("replacement_lost")?;
+        let mismatches = mismatched_faces(app, idx, &self.expected, read);
+        self.record["override_evidence"] = json!(if app.demo {
+            "demo"
+        } else if read.overrides.is_some() {
+            "post_relink_event"
+        } else if self.expected.iter().any(|face| face.override_write) {
+            // An unchanged override need not be broadcast again on link.
+            "staging_event_and_live_state"
+        } else {
+            "default_live_state"
+        });
+        self.record["mismatched_faces"] = json!(mismatches);
+        if !mismatches.is_empty() {
+            return Err("post_relink_appearance_mismatch");
+        }
+        self.record["post_relink_faces"] = json!(self.expected.len());
+        Ok(true)
+    }
+
+    pub fn release(&mut self, app: &mut App) {
+        let Some(id) = self.job else { return };
         if let Some(j) = app
             .build
             .replacement
@@ -168,6 +233,15 @@ impl Swap {
         {
             if j.approved {
                 j.stop_agent();
+                // The native job can outlive a cancelled or timed-out MCP
+                // request. Leave a pending record with the backup location,
+                // never a claim that restoration finished.
+                if self.checkpoint.is_none() {
+                    self.record["phase"] = json!("rollback");
+                    self.record["backup_folder"] = json!(j.backup_folder());
+                    self.record["verification_error"] = json!(j.audit_failure());
+                    let _ = recovery::Save::start(app, id, self.record.clone());
+                }
             } else {
                 let ids = j.inventory_ids();
                 app.build.replacement.job = None;
@@ -281,10 +355,15 @@ impl Swap {
         if j.stage.terminal() {
             let ok = j.stage == Stage::Done;
             let mut answer = json!({"ok":ok,"job":id,"object":new,"original":old,"link":j.number,"message":j.message,
-                "appearance_verified":ok && !self.expected.is_empty(),
+                "appearance_verified":ok && self.record["post_relink_faces"].as_u64().is_some_and(|n| n > 0),
+                "override_evidence":self.record["override_evidence"],"mismatched_faces":self.record["mismatched_faces"],
+                "permissions_verified":ok,"contents_verified":ok,"placement_verified":ok,
+                "rollback":j.rollback_status(),
                 "original_retained":app.world.objects.index_of_uuid(&old).is_some()});
             if !ok {
                 answer["error"] = json!("replacement_failed");
+                answer["verification_error"] = json!(j.audit_failure());
+                answer["backup_folder"] = json!(j.backup_folder());
             }
             if dry {
                 return Ok(Step::Finish(answer));
@@ -302,6 +381,34 @@ impl Swap {
             {
                 return Err("user_editing_linkset".into());
             }
+        }
+        if j.rollback_status() == "in_progress" && !self.rollback_saved && !dry {
+            self.record["phase"] = json!("rollback");
+            self.record["verification_error"] = json!(j.audit_failure());
+            self.record["backup_folder"] = json!(j.backup_folder());
+            self.checkpoint = Some(recovery::Save::start(app, id, self.record.clone())?);
+            self.rollback_saved = true;
+            return Ok(Step::Wait);
+        }
+        if j.audit_pending() {
+            if !self.postflight && self.record["phase"] != "verify_relink" {
+                self.record["phase"] = json!("verify_relink");
+                self.record["backup_folder"] = json!(j.backup_folder());
+                self.checkpoint = Some(recovery::Save::start(app, id, self.record.clone())?);
+                return Ok(Step::Wait);
+            }
+            let result = match self.postflight(app, new, read) {
+                Ok(false) => return Ok(Step::Wait),
+                Ok(true) => Ok(()),
+                Err(reason) => Err(reason),
+            };
+            app.build
+                .replacement
+                .job
+                .as_mut()
+                .ok_or("replacement_lost")?
+                .confirm_appearance(result);
+            return Ok(Step::Wait);
         }
         if j.stage != Stage::ReadScripts || j.approved {
             return Ok(Step::Wait);
@@ -336,7 +443,10 @@ impl Swap {
             if !read.ready(app)? {
                 return Ok(Step::Wait);
             }
-            if !appearance_matches(app, &self.expected, read) {
+            if !app.demo && self.expected.iter().any(|f| f.override_write) && !read.await_override()? {
+                return Ok(Step::Wait);
+            }
+            if !mismatched_faces(app, source, &self.expected, read).is_empty() {
                 return Err("staging_appearance_mismatch_original_unchanged".into());
             }
         }
@@ -354,6 +464,30 @@ impl Swap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replacement_checks_texture_settings_material_and_override_per_destination() {
+        let expected = Face {
+            dest: 2,
+            te: TextureFace::default(),
+            legacy: None,
+            pbr: Uuid::new_v4(),
+            over: PbrOverride {
+                roughness_factor: Some(0.7),
+                ..Default::default()
+            },
+            override_write: true,
+        };
+        assert!(expected.matches(expected.te, expected.pbr, None, &expected.over));
+        let mut wrong = expected.te;
+        wrong.texture = Uuid::new_v4();
+        assert!(!expected.matches(wrong, expected.pbr, None, &expected.over));
+        let mut wrong = expected.te;
+        wrong.material_id = Uuid::new_v4();
+        assert!(!expected.matches(wrong, expected.pbr, None, &expected.over));
+        assert!(!expected.matches(expected.te, Uuid::nil(), None, &expected.over));
+        assert!(!expected.matches(expected.te, expected.pbr, None, &PbrOverride::default()));
+    }
+
     #[test]
     fn replacement_map_requires_explicit_unique_destinations() {
         assert_eq!(mapping(2, 2, None).unwrap(), vec![0, 1]);

@@ -14,12 +14,11 @@ use aurora_i18n::tr;
 use aurora_net::{
     NetCommand,
     inventory::InvItem,
-    scripts::{CompileTarget, InventoryImport, MAX_SOURCE, ScriptSaved, ScriptTarget},
+    scripts::{CompileTarget, InventoryImport, ScriptSaved, ScriptTarget},
 };
 use egui::{RichText, vec2};
 use std::{
     collections::VecDeque,
-    io::Read,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -34,14 +33,18 @@ pub(crate) fn is_lsl(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("lsl"))
 }
 
-struct Draft {
-    id: Uuid,
+pub(crate) struct Draft {
+    pub(crate) id: Uuid,
+    pub(crate) selected: bool,
     issues: Vec<lint::Issue>,
     result: Option<(String, Vec<String>)>,
     colors: ImportHighlighter,
-    file: String,
-    name: String,
+    pub(crate) file: String,
+    pub(crate) name: String,
     description: String,
+    path: PathBuf,
+    original: String,
+    watch: bool,
     source: String,
 }
 
@@ -59,24 +62,20 @@ impl Draft {
         }
         let file = path.file_name().and_then(|n| n.to_str()).ok_or_else(invalid)?.to_owned();
         let name = path.file_stem().and_then(|n| n.to_str()).ok_or_else(invalid)?.trim().to_owned();
-        let mut source = String::new();
-        std::fs::File::open(path)
-            .and_then(|f| f.take((MAX_SOURCE + 4) as u64).read_to_string(&mut source))
-            .map_err(|_| invalid())?;
-        if source.starts_with('\u{feff}') {
-            source.remove(0);
-        }
-        if source.len() > MAX_SOURCE || source.trim().is_empty() || source.contains('\0') {
-            return Err(invalid());
-        }
+        let path = path.canonicalize().map_err(|_| invalid())?;
+        let source = super::script_watch::read_local(&path).map_err(|_| invalid())?;
         Ok(Self {
             id: Uuid::new_v4(),
+            selected: true,
             issues: lint::check(&source),
             result: None,
             colors: Default::default(),
             file,
             name,
             description: String::new(),
+            path,
+            original: source.clone(),
+            watch: false,
             source,
         })
     }
@@ -92,6 +91,7 @@ struct Options {
 }
 
 struct Pending {
+    mapping: Option<(PathBuf, String)>,
     processed: Option<ImportOutput>,
     draft: Uuid,
     request: Uuid,
@@ -107,8 +107,9 @@ pub(crate) struct Importer {
     editor: ScriptSettings,
     picker: Option<crossbeam_channel::Receiver<Loaded>>,
     drops: VecDeque<crossbeam_channel::Receiver<Loaded>>,
-    drafts: Vec<Draft>,
-    active: usize,
+    pub(crate) drafts: Vec<Draft>,
+    pub(crate) active: usize,
+    batch: usize,
     pub(crate) focused: bool,
     settings: Option<Options>,
     queue: VecDeque<(Uuid, Options)>,
@@ -172,6 +173,19 @@ impl App {
         })
     }
 
+    pub(super) fn inventory_script_options(&self) -> Option<(Uuid, InventoryImport)> {
+        let o = self.lsl_defaults()?;
+        actions::destination(&self.world.inventory, o.folder).then(|| {
+            (
+                o.folder,
+                InventoryImport {
+                    compile: o.compile,
+                    permissions: o.rights.permissions(),
+                },
+            )
+        })
+    }
+
     pub(super) fn pick_lsl(&mut self) {
         if self.lsl_defaults().is_none() {
             self.world.system_notice(tr!("lsl-import-unavailable"), Topic::Warning);
@@ -211,6 +225,11 @@ impl App {
             }
             return;
         };
+        // Files arriving after confirmation belong to the next batch.
+        if self.imports.confirm || self.imports.asset_busy() {
+            return;
+        }
+        let before = self.imports.scripts.drafts.len();
         let s = &mut self.imports.scripts;
         s.editor.clone_from(&self.settings.script_editor);
         if let Some(result) = s.picker.as_ref().and_then(poll) {
@@ -243,6 +262,14 @@ impl App {
                     s.focused = true;
                     widgets::open_floater(&self.egui_ctx, WINDOW, &mut self.imports.open);
                 }
+            }
+        }
+        if s.drafts.len() != before {
+            self.imports.active = None;
+            self.imports.tab = crate::imports::ui::Tab::Batch;
+            self.imports.choice = crate::imports::Choice::Bulk;
+            if self.imports.type_filters != [false; 5] {
+                self.imports.type_filters = [true; 5];
             }
         }
         if s.pending.is_some() {
@@ -296,6 +323,7 @@ impl App {
         let name = draft.name.trim().to_owned();
         let source = processed.as_ref().map_or(draft.source.as_str(), ImportOutput::source).to_owned();
         s.pending = Some(Pending {
+            mapping: draft.watch.then(|| (draft.path.clone(), draft.original.clone())),
             processed,
             draft: id,
             request,
@@ -335,6 +363,11 @@ impl App {
             return;
         };
         if item.owner != self.world.agent_id || item.parent != pending.options.folder || item.asset_type != 10 || item.id.is_nil() {
+            self.imports.scripts.result(
+                pending.draft,
+                tr!("script-save-unconfirmed"),
+                vec![tr!("script-save-unconfirmed").to_owned()],
+            );
             self.world.system_notice(tr!("script-save-unconfirmed"), Topic::Warning);
             return;
         }
@@ -366,7 +399,27 @@ impl App {
                 item.next_owner_mask
             );
         }
+        let mut item = item;
+        if !saved.asset.is_nil() {
+            item.asset_id = saved.asset;
+        }
         self.world.inventory.add_items(vec![item]);
+        if saved.compiled
+            && saved.errors.is_empty()
+            && !saved.asset.is_nil()
+            && let Some((path, original)) = pending.mapping
+        {
+            self.watch_imported_script(
+                ScriptTarget {
+                    object: Uuid::nil(),
+                    item: id,
+                },
+                path,
+                original,
+                pending.options.compile,
+                pending.options.preprocess,
+            );
+        }
         if self.world.rlva.has("showinv") || self.world.rlva.has("viewscript") {
             return;
         }
@@ -407,10 +460,14 @@ impl App {
 }
 
 impl Draft {
+    pub(crate) fn can_select(&self) -> bool {
+        self.result.is_none()
+    }
+
     fn ready(&self) -> bool {
         self.result.is_none() && self.valid() && !self.issues.iter().any(|i| i.error)
     }
-    fn status(&self, p: &Palette) -> (&str, egui::Color32) {
+    pub(crate) fn status(&self, p: &Palette) -> (&str, egui::Color32) {
         if let Some((label, errors)) = &self.result {
             (label, if errors.is_empty() { p.teal } else { p.danger })
         } else if !self.ready() {
@@ -424,8 +481,17 @@ impl Draft {
 }
 
 impl Importer {
+    #[cfg(test)]
+    pub(crate) fn add_test_draft(&mut self, path: &Path) -> Uuid {
+        let draft = Draft::load(path).unwrap();
+        let id = draft.id;
+        self.drafts.push(draft);
+        id
+    }
+
     fn result(&mut self, id: Uuid, label: &str, errors: Vec<String>) {
         if let Some(d) = self.drafts.iter_mut().find(|d| d.id == id) {
+            d.selected = false;
             d.result = Some((label.to_string(), errors));
         }
     }
@@ -436,82 +502,64 @@ impl Importer {
         }
     }
 
-    fn busy(&self) -> bool {
+    pub(crate) fn busy(&self) -> bool {
         self.pending.is_some() || !self.queue.is_empty()
     }
 
-    pub(crate) fn rows(&mut self, ui: &mut egui::Ui, p: &Palette, rail: bool) {
-        if self.drafts.is_empty() {
-            return;
+    pub(crate) fn loading(&self) -> bool {
+        self.picker.is_some() || !self.drops.is_empty()
+    }
+
+    pub(crate) fn selected(&self) -> impl Iterator<Item = &Draft> {
+        self.drafts.iter().filter(|d| d.selected)
+    }
+
+    pub(crate) fn valid_batch(&self, inv: &Inventory) -> bool {
+        !self.loading() && self.selection_valid(inv)
+    }
+
+    pub(crate) fn selection_valid(&self, inv: &Inventory) -> bool {
+        self.selected().next().is_none()
+            || (self.settings.is_some_and(|o| actions::destination(inv, o.folder)) && self.selected().all(Draft::ready))
+    }
+
+    pub(crate) fn start(&mut self) {
+        if let Some(options) = self.settings {
+            self.queue
+                .extend(self.drafts.iter().filter(|d| d.selected && d.ready()).map(|d| (d.id, options)));
         }
-        ui.add_space(5.);
-        ui.horizontal(|ui| {
-            if rail {
-                if ui
-                    .small_button(if self.focused { "‹" } else { "{}" })
-                    .on_hover_text(tr!("import-menu-scripts"))
-                    .clicked()
-                {
-                    self.focused = !self.focused;
-                }
-            } else {
-                let width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
-                if ui
-                    .add_sized([width, 31.], egui::Button::selectable(!self.focused, tr!("lsl-other-assets")))
-                    .clicked()
-                {
-                    self.focused = false;
-                }
-                let label = format!("{}  {}", tr!("import-menu-scripts"), self.drafts.len());
-                if ui.add_sized([width, 31.], egui::Button::selectable(self.focused, label)).clicked() {
-                    self.focused = true;
-                }
-            }
-        });
-        if !self.focused {
-            return;
-        }
-        let busy = self.busy();
-        let mut remove = None;
-        crate::ui::scroll_area::ScrollArea::vertical()
-            .id_salt("script_queue")
-            .max_height(ui.available_height().max(80.))
-            .show(ui, |ui| {
-                for (i, d) in self.drafts.iter().enumerate() {
-                    let (status, color) = d.status(p);
-                    ui.push_id(d.id, |ui| {
-                        ui.horizontal(|ui| {
-                            let name = if rail { format!("{}", i + 1) } else { d.file.clone() };
-                            let selected = i == self.active;
-                            let button =
-                                egui::Button::selectable(selected, RichText::new(name).color(if selected { p.on_accent } else { color }))
-                                    .truncate();
-                            if ui
-                                .add_sized([(ui.available_width() - if rail { 0. } else { 86. }).max(18.), 31.], button)
-                                .on_hover_text(&d.file)
-                                .clicked()
-                            {
-                                self.active = i
-                            }
-                            if !rail && ui.add_enabled(!busy, egui::Button::new(tr!("common-remove"))).clicked() {
-                                remove = Some(i);
-                            }
-                        });
-                        if !rail {
-                            ui.label(RichText::new(status).small().color(color));
-                            ui.add_space(5.);
-                        }
-                    });
-                }
-            });
-        if let Some(i) = remove {
+        self.batch = self.queue.len();
+    }
+
+    pub(crate) fn cancel_remaining(&mut self) {
+        self.batch = self.batch.saturating_sub(self.queue.len());
+        self.queue.clear();
+        self.processing = None;
+    }
+
+    pub(crate) fn progress(&self) -> (usize, usize) {
+        let left = self.queue.len() + usize::from(self.pending.is_some());
+        (self.batch.saturating_sub(left), self.batch)
+    }
+
+    pub(crate) fn current_name(&self) -> Option<String> {
+        let id = self.pending.as_ref().map(|p| p.draft).or_else(|| self.queue.front().map(|t| t.0))?;
+        self.drafts.iter().find(|d| d.id == id).map(|d| d.name.clone())
+    }
+
+    pub(crate) fn remove(&mut self, id: Uuid) -> bool {
+        let Some(i) = self.drafts.iter().position(|d| d.id == id) else {
+            return false;
+        };
+        if !self.busy() {
             self.drafts.remove(i);
             self.active = self
                 .active
                 .saturating_sub(usize::from(i < self.active))
                 .min(self.drafts.len().saturating_sub(1));
-            self.focused = !self.drafts.is_empty();
+            self.focused &= !self.drafts.is_empty();
         }
+        true
     }
 
     pub(crate) fn settings(&mut self, ui: &mut egui::Ui, p: &Palette, inv: &Inventory) {
@@ -527,6 +575,7 @@ impl Importer {
                 field(ui, &mut draft.name, 63, tr!("import-name-help"));
                 ui.label(tr!("common-description"));
                 field(ui, &mut draft.description, 127, tr!("import-description-hint"));
+                widgets::checkbox(ui, p, &mut draft.watch, tr!("lsl-import-watch")).on_hover_text(draft.path.display().to_string());
             });
             ui.add_space(10.);
             ui.label(RichText::new(tr!("lsl-import-options")).size(15.).strong());
@@ -570,25 +619,6 @@ impl Importer {
         if !actions::destination(inv, options.folder) {
             ui.colored_label(p.amber, tr!("common-folder-not-found"));
         }
-    }
-
-    pub(crate) fn footer(&mut self, ui: &mut egui::Ui, p: &Palette, inv: &Inventory) {
-        let Some(options) = self.settings else { return };
-        let n = self.drafts.iter().filter(|d| d.ready()).count();
-        ui.horizontal_centered(|ui| {
-            ui.colored_label(p.teal, tr!("import-free"));
-            if self.busy() {
-                ui.spinner();
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_enabled_ui(n > 0 && !self.busy() && actions::destination(inv, options.folder), |ui| {
-                    if widgets::primary_button_sized(ui, p, &tr!("lsl-import-count", count = n), vec2(145., 32.)).clicked() {
-                        self.queue.extend(self.drafts.iter().filter(|d| d.ready()).map(|d| (d.id, options)));
-                        ui.ctx().request_repaint();
-                    }
-                });
-            });
-        });
     }
 
     pub(crate) fn preview(&mut self, ui: &mut egui::Ui, p: &Palette, expanded: &mut bool) {
@@ -657,7 +687,9 @@ impl Importer {
                         .frame(egui::Frame::NONE)
                         .show(ui);
                     if out.response.changed() {
-                        d.result = None;
+                        if d.result.take().is_some() {
+                            d.selected = true;
+                        }
                         d.issues = lint::check(&d.source);
                     }
                     if jump.is_some() {
@@ -781,7 +813,7 @@ mod tests {
         assert_eq!(rows[1].source, source);
         assert!(rows[0].valid());
         assert!(load(&vec![path.clone(); LIMIT + 1]).is_err());
-        for data in [vec![0xff], vec![0], vec![], vec![b'a'; MAX_SOURCE + 1]] {
+        for data in [vec![0xff], vec![0], vec![], vec![b'a'; aurora_net::scripts::MAX_SOURCE + 1]] {
             std::fs::write(&path, data).unwrap();
             assert!(Draft::load(&path).is_err());
         }

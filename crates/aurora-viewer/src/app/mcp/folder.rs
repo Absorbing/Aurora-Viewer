@@ -36,18 +36,30 @@ const UNAVAILABLE: &str = "import_folder_unavailable";
 const INVALID: &str = "invalid_import_subfolder";
 
 #[cfg(windows)]
-fn link(meta: &fs::Metadata) -> bool {
+pub(super) fn link(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     // A Windows junction can redirect outside the selected folder too.
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 #[cfg(not(windows))]
-fn link(meta: &fs::Metadata) -> bool {
+pub(super) fn link(meta: &fs::Metadata) -> bool {
     meta.is_symlink()
 }
 
-pub(super) fn script_text(root: &str, relative: &str) -> Result<String, String> {
+pub(super) fn valid_script_path(path: &str) -> bool {
+    path.len() <= 4096
+        && !path.contains([':', '\0'])
+        && path
+            .split(['/', '\\'])
+            .all(|part| !matches!(part, "" | "." | "..") && !part.ends_with(['.', ' ']))
+        && Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("lsl") || e.eq_ignore_ascii_case("txt"))
+}
+
+pub(in crate::app) fn script_text(root: &str, relative: &str) -> Result<String, String> {
     use aurora_net::scripts::MAX_SOURCE;
     use std::io::Read;
     let root = Path::new(root);
@@ -57,20 +69,16 @@ pub(super) fn script_text(root: &str, relative: &str) -> Result<String, String> 
     let base = root.canonicalize().map_err(|_| UNAVAILABLE)?;
     let mut file = base.clone();
     let invalid = "invalid_script_path";
-    if relative.len() > 4096 || relative.contains([':', '\0']) {
+    if !valid_script_path(relative) {
         return Err(invalid.into());
     }
     for part in relative.split(['/', '\\']) {
-        if matches!(part, "" | "." | "..") || part.ends_with(['.', ' ']) {
-            return Err(invalid.into());
-        }
         file.push(part);
         if link(&fs::symlink_metadata(&file).map_err(|_| "script_file_missing")?) {
             return Err(invalid.into());
         }
     }
-    let ext = file.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
-    if !matches!(ext.as_str(), "lsl" | "txt") || !file.is_file() || !file.canonicalize().is_ok_and(|p| p.starts_with(&base)) {
+    if !file.is_file() || !file.canonicalize().is_ok_and(|p| p.starts_with(&base)) {
         return Err(invalid.into());
     }
     let mut text = String::new();

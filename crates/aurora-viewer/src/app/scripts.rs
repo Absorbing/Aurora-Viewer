@@ -571,6 +571,12 @@ impl App {
                 .is_some_and(|info| info.can_edit && !aurora_net::scripts::is_slua_item(info.flags))
     }
 
+    pub(super) fn watched_script_revision(&self, target: ScriptTarget) -> Option<(Uuid, String)> {
+        let info = self.script_info(target)?;
+        (info.can_edit && !aurora_net::scripts::is_slua_item(info.flags) && (info.owner == self.world.agent_id || !target.object.is_nil()))
+            .then_some((info.asset, info.name))
+    }
+
     pub(super) fn mcp_load_script(&self, target: ScriptTarget, request: Uuid) -> Option<NetCommand> {
         if self.world.rlva.has("viewscript") || self.world.rlva.has("showinv") || target.object.is_nil() {
             return None;
@@ -637,6 +643,11 @@ impl App {
     }
 
     pub(super) fn open_script_from(&mut self, target: ScriptTarget, owner: Option<egui::Id>) {
+        if self.script_watch.saving(target) && !self.script_editors.documents.iter().any(|e| e.target == target) {
+            self.world
+                .system_notice(aurora_i18n::tr!("script-saving"), crate::world::notice_topics::Topic::Items);
+            return;
+        }
         if self.world.rlva.has("viewscript") {
             self.rlva_view_blocked(10);
             return;
@@ -706,6 +717,7 @@ impl App {
             .collect();
         for (target, info) in rights {
             if let Some(e) = self.script_editors.documents.iter_mut().find(|e| e.target == target) {
+                e.watch = self.script_watch.editor_status(target);
                 e.can_read = info.as_ref().is_some_and(|i| i.can_read);
                 e.can_edit = info.as_ref().is_some_and(|i| i.can_edit);
                 e.can_reset = info.is_some() && !target.object.is_nil();
@@ -729,6 +741,7 @@ impl App {
     pub(super) fn apply_script_action(&mut self, action: Action) {
         match action {
             Action::Debug => self.script_editors.open_debug(),
+            Action::Unmap(target) => self.script_watch.unmap(target),
             Action::Rename { target, name } => {
                 // Permissions are rechecked when the UI action is executed.
                 if self.script_info(target).is_some_and(|info| info.can_edit) {
@@ -1029,7 +1042,8 @@ impl App {
     }
 
     pub(super) fn script_saved(&mut self, request: Uuid, target: ScriptTarget, result: Result<ScriptSaved, String>) {
-        if !self.script_editors.saved(request, target, &result) {
+        let editor = self.script_editors.saved(request, target, &result);
+        if !self.script_watch_reply(request, target, &result, editor) && !editor {
             return;
         }
         if let Some(running) = self.script_editors.take_running_correction(target) {

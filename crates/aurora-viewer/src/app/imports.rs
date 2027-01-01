@@ -786,6 +786,10 @@ impl App {
                     }
                 }
                 Action::Remove(id) => {
+                    if self.imports.scripts.remove(id) {
+                        self.imports.reconcile_active();
+                        continue;
+                    }
                     // a row's twin (Try it on) goes with it, unless it was a
                     // local preview of its own before Add to the upload: that
                     // one stays, as Clear queue keeps the local previews

@@ -312,8 +312,8 @@ simulator's physics.
 ## Creator tools
 
 - **LSL scripts** in Build > Import and UTF-8 `.lsl` files dropped onto the
-  viewer open the Scripts queue in Import. Add up to 16 files, including
-  scripts from mixed file or folder selections. Select a file to edit its
+  viewer join the same Everything queue as other assets. Filter to scripts
+  or mix up to 16 scripts with files and folders. Select a row to edit its
   complete source, name and description. Expand the code pane or select
   an issue to jump to it. Local diagnostics check structure and known
   function signatures. Choose a folder, permissions, compilation target,
@@ -321,6 +321,9 @@ simulator's physics.
   creates new inventory scripts, defaulting to Scripts and each filename
   without its extension. It leaves existing items and local files alone.
   Compiler results appear per file. Saved scripts do not run in inventory.
+  Enable file watching on an individual script to apply later local edits
+  to its new inventory item until logout. Stop watching in the script editor.
+  Each mapping tracks one item by UUID and leaves the local file untouched.
 - **MCP control** under World lets a paired local client build while you
   continue using the viewer. Set an upload folder and a shared session
   budget, check the pairing code and stop access from the same window.
@@ -347,7 +350,10 @@ simulator's physics.
   the image. Capture timed bursts and check the actual frame times,
   particle count, frame rate, focus and detail. The companion manages
   the temporary PNG files. Enable HUD access in Session for explicit
-  HUD photos and surface touches until MCP stops. The agent can stage
+  HUD photos, prim discovery and surface touches until MCP stops. A separate
+  option permits brief movement and vehicle controls. The agent can deploy
+  a script to multiple prims, watch a file for changes, group package files,
+  reuse named material uploads and save install plans. It can stage
   linked mesh replacements, verify textures and PBR material assets, place
   objects relative to your heading, and read local recovery checkpoints.
   See the [local MCP setup and tool reference](../scripts/AURORA_MCP.md).

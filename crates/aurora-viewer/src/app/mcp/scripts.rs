@@ -13,6 +13,7 @@ pub(super) struct Script {
     object: Uuid,
     name: String,
     source: String,
+    watch: Option<(String, String)>,
     item: Option<Uuid>,
     stage: Stage,
     list_offset: Option<usize>,
@@ -152,16 +153,28 @@ impl Script {
             stage: Stage::Start,
             list_offset: None,
             reading: false,
+            watch: None,
             file: None,
         }
     }
 
-    pub(super) fn input(app: &App, object: Uuid, name: String, source: Option<String>, path: Option<String>, item: Option<Uuid>) -> Self {
+    pub(super) fn input(
+        app: &App,
+        object: Uuid,
+        name: String,
+        source: Option<String>,
+        path: Option<String>,
+        item: Option<Uuid>,
+        watch: bool,
+    ) -> Self {
         let mut script = Self::new(object, name, String::new(), item);
         match (source, path) {
-            (Some(text), None) => script.source = text,
+            (Some(text), None) if !watch => script.source = text,
             (None, Some(path)) => {
                 let root = app.mcp.root.trim().to_owned();
+                if watch {
+                    script.watch = Some((root.clone(), path.clone()));
+                }
                 let (tx, rx) = std::sync::mpsc::channel();
                 script.file = Some(rx);
                 app.scene.jobs.execute(move || {
@@ -190,6 +203,9 @@ impl Script {
     pub(super) fn poll(&mut self, app: &mut App) -> Result<Step, String> {
         let object = self.object;
         let read_only = self.reading || self.list_offset.is_some();
+        if self.watch.as_ref().is_some_and(|(root, _)| !app.mcp_watch_enabled(root)) {
+            return Err("script_mapping_disabled".into());
+        }
         let idx = if read_only {
             objects::readable(app, object)?
         } else {
@@ -351,6 +367,9 @@ impl Script {
                     return Err("script_identity_mismatch".into());
                 }
                 let target = ScriptTarget { object, item: it.item_id };
+                if app.script_watch.mapped(target) {
+                    return Err("script_already_mapped".into());
+                }
                 if !app.mcp_can_save_script(target) {
                     return Err("script_not_editable_lsl".into());
                 }
@@ -361,7 +380,11 @@ impl Script {
                     request,
                     target,
                     handle,
-                    source: std::mem::take(&mut self.source),
+                    source: if self.watch.is_some() {
+                        self.source.clone()
+                    } else {
+                        std::mem::take(&mut self.source)
+                    },
                     options: ScriptOptions {
                         compile: CompileTarget::Mono,
                         running: true,
@@ -393,6 +416,27 @@ impl Script {
                 if let Some(report) = diagnostics(item, saved) {
                     return Ok(Step::Finish(report));
                 }
+                if let Some((root, path)) = &self.watch {
+                    if let Some(it) = app
+                        .build
+                        .contents
+                        .objects
+                        .get_mut(&object)
+                        .and_then(|listing| listing.items.iter_mut().find(|it| it.item_id == item))
+                    {
+                        it.asset_id = saved.asset;
+                    }
+                    if let Err(reason) = app.watch_mcp_script(
+                        ScriptTarget { object, item },
+                        root.clone(),
+                        path.clone(),
+                        std::mem::take(&mut self.source),
+                    ) {
+                        return Ok(Step::Finish(
+                            json!({"ok":false,"object":object,"item":item,"compiled":true,"watch":false,"error":reason}),
+                        ));
+                    }
+                }
                 app.build.contents.running.remove(&(object, item));
                 self.stage = Stage::Running(now, now);
                 Ok(Step::send(NetCommand::Build(BuildCmd::GetScriptRunning {
@@ -406,7 +450,7 @@ impl Script {
                 let running = app.build.contents.running.get(&(object, item)).map(|(running, _)| *running);
                 if running == Some(true) || start.elapsed() > Duration::from_secs(8) {
                     return Ok(Step::Finish(json!({"ok":running==Some(true),"object":object,"item":item,
-                        "compiled":true,"running":running,"errors":[],"error":(running!=Some(true)).then_some("running_unconfirmed")})));
+                        "compiled":true,"watch":self.watch.is_some(),"running":running,"errors":[],"error":(running!=Some(true)).then_some("running_unconfirmed")})));
                 }
                 if last.elapsed() < Duration::from_secs(1) {
                     return Ok(Step::Wait);
