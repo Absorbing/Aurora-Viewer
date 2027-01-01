@@ -122,6 +122,7 @@ impl<'a> View<'a> {
         let point = root.attachment_point();
         let is_hud = hud(w, point);
         row["object"] = json!(root.full_id);
+        row["user_editing"] = json!(row["user_editing"] == true || super::objects::locked(self.app, idx));
         row["point"] = json!(point);
         row["point_name"] = json!(point_name(w, point));
         row["hud"] = json!(is_hud);
@@ -145,7 +146,7 @@ impl<'a> View<'a> {
         let blocked = wardrobe::blocked(self.app, entry, worn);
         let mut row = json!({
             "item":id,"entry":entry,"name":item.name,"type":item.asset_type,"folder":item.parent,
-            "linked":linked,"worn":worn,"owner":permissions(item.owner_mask),"next_owner":permissions(item.next_owner_mask),
+            "linked":linked,"worn":worn,"user_editing":wardrobe::editing(self.app,id),"owner":permissions(item.owner_mask),"next_owner":permissions(item.next_owner_mask),
             "can_remove":worn && blocked.is_none(),"can_add":!worn && blocked.is_none(),"blocked_reason":blocked
         });
         if item.asset_type == 6 {

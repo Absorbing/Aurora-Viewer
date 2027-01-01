@@ -13,24 +13,59 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+/// Only operations that share the Current Outfit write slot belong here.
+/// An editor can be open (or have a local preview) without using that slot.
 pub(super) fn busy(app: &App) -> bool {
-    app.shape_ui.open
-        || app.shape_ui.loading.is_some()
-        || app.shape_ui.draft.as_ref().is_some_and(|d| d.pending.is_some() || d.dirty())
-        || app.wearable_ui.open
-        || app.wearable_ui.loading.is_some()
-        || app.physics_ui.open
-        || app.physics_ui.loading.is_some()
-        || app.appearance_ui.pending.is_some()
-        || (app.panels.appearance && app.appearance_ui.editing)
-        || app.inventory_ui.pending.is_some()
+    let inv = &app.world.inventory;
+    app.appearance_ui.pending.is_some()
+        || app.appearance_ui.save_as.is_some()
+        || appearance::cof(inv).is_some_and(|cof| app.inventory_ui.pending_refresh.contains(&cof))
+        || !app.inventory_ui.wear_copy_groups.is_empty()
         || app.world.attachment_inventory.linking()
         || app.world.rlva.appearance_busy
         || !app.world.rlva.appearance.is_empty()
-        || app.outfit_batch.is_some()
-        || app.outfit_portrait.is_some()
-        || app.avatar_studio.active
-        || app.studio_transition.busy()
+        || app.outfit_batch_changing()
+        || app.physics_ui.creating_layer()
+        // Native saves can immediately replace a COF link in their reply.
+        || [app.shape_ui.draft.as_ref(),app.wearable_ui.draft.as_ref(),app.physics_ui.draft.as_ref()]
+            .into_iter().flatten().any(|d| d.pending.is_some())
+}
+
+fn editing_wearable(
+    shape: &crate::shape_editor::State,
+    clothing: &crate::wearable_editor::State,
+    physics: &crate::physics_editor::State,
+    item: Uuid,
+) -> bool {
+    // A suspended clothing editor keeps its draft while Shape has focus.
+    let owns = |loading: Option<(Uuid, Uuid)>, draft: Option<&crate::shape_editor::Draft>| {
+        loading.is_some_and(|(id, _)| id == item) || draft.is_some_and(|draft| draft.item.id == item)
+    };
+    owns(shape.loading, shape.draft.as_ref())
+        || owns(clothing.loading, clothing.draft.as_ref())
+        || owns(physics.loading, physics.draft.as_ref())
+        || physics.editing_item() == Some(item)
+}
+
+/// Callers pass the original inventory UUID. Object edits protect the live
+/// attachment's linkset, not every attachment at the same point.
+pub(super) fn editing(app: &App, item: Uuid) -> bool {
+    let w = &app.world;
+    editing_wearable(&app.shape_ui, &app.wearable_ui, &app.physics_ui, item)
+        || (app.panels.appearance && app.appearance_ui.dragged_layer() == Some(item))
+        || app.inventory_ui.editing_item(&w.inventory, item)
+        || app.dual_inventory_ui.editing_item(&w.inventory, item)
+        || w.worn_attachment(&item).is_some_and(|idx| objects::locked(app, idx))
+}
+
+pub(super) fn check_write(app: &App, item: Uuid) -> Result<(), &'static str> {
+    if editing(app, item) {
+        Err("user_editing")
+    } else if busy(app) {
+        Err("outfit_busy")
+    } else {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,16 +136,14 @@ pub(super) fn blocked(app: &App, entry: Uuid, worn: bool) -> Option<String> {
 
 impl Goal {
     fn prepare(app: &App, entry: Uuid, op: Operation) -> Result<(Self, Wear), String> {
-        if busy(app) {
-            return Err("user_editing".into());
-        }
         let w = &app.world;
         let inv = &w.inventory;
+        let item = actions::original(inv, entry).ok_or("unknown_inventory_item")?;
+        check_write(app, item)?;
         let cof = appearance::cof(inv).ok_or("outfit_not_ready")?;
         if !appearance::complete(inv, cof) || (!app.demo && (!w.inventory_writable() || !w.outfit.is_idle())) {
             return Err("outfit_not_ready".into());
         }
-        let item = actions::original(inv, entry).ok_or("unknown_inventory_item")?;
         let it = inv.items.get(&item).ok_or("unknown_inventory_item")?;
         if item.is_nil()
             || it.owner != w.agent_id
@@ -184,9 +217,6 @@ impl Goal {
                 if let Some(i) = w.worn_attachment(&item) {
                     if w.concealed(i) || w.objects.get(i).is_none_or(|o| o.is_client_preview()) {
                         return Err("unavailable_outfit_item".into());
-                    }
-                    if objects::locked(app, i) {
-                        return Err("user_editing".into());
                     }
                     if w.rlva_locked_attachment(i) {
                         return Err("attachment_locked".into());
@@ -372,6 +402,86 @@ impl Change {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_a_shape_does_not_lock_the_neck_fix_or_other_wearables() {
+        let (mut world, mut shape) = crate::shape_editor::tests::fixture();
+        let mut clothing = crate::wearable_editor::State::default();
+        let physics = crate::physics_editor::State::default();
+        let draft = shape.draft.as_mut().unwrap();
+        let body = draft.item.id;
+        draft.edited.params.insert(33, 1.75);
+        let neck = Uuid::from_u128(723); // spare attachment
+        let shirt = Uuid::from_u128(722);
+        assert_eq!(world.inventory.items[&neck].asset_type, 6);
+        assert!(editing_wearable(&shape, &clothing, &physics, body));
+        assert!(!editing_wearable(&shape, &clothing, &physics, neck));
+        assert!(!editing_wearable(&shape, &clothing, &physics, shirt));
+        let before = shape.draft.as_ref().unwrap().edited.params.clone();
+        let cof = appearance::cof(&world.inventory).unwrap();
+        let link = world.inventory.folders[&cof]
+            .items
+            .iter()
+            .copied()
+            .find(|id| actions::original(&world.inventory, *id) == Some(body))
+            .unwrap();
+        let mut inventory = crate::ui::inventory::InventoryUi::default();
+        inventory.selected = Some(link);
+        assert!(!inventory.editing_item(&world.inventory, body));
+        inventory.dialog = Some(crate::ui::inventory::EditDialog::Properties(link));
+        assert!(inventory.editing_item(&world.inventory, body));
+        assert!(!inventory.editing_item(&world.inventory, neck));
+
+        for (wear, expected) in [
+            (
+                Wear::WearItem {
+                    item: neck,
+                    replace: false,
+                    point: 5,
+                },
+                true,
+            ),
+            (Wear::Remove(neck), false),
+        ] {
+            let (change, _) = appearance::plan(&world.inventory, wear, &Default::default()).unwrap();
+            appearance::demo_mutate(&mut world.inventory, world.agent_id, &change).unwrap();
+            assert_eq!(
+                appearance::folder_links(&world.inventory, cof)
+                    .iter()
+                    .any(|link| link.target == neck),
+                expected
+            );
+            assert_eq!(crate::shape_editor::worn_shape(&world), Some(body));
+            assert_eq!(shape.draft.as_ref().unwrap().edited.params, before);
+        }
+        clothing.loading = Some((shirt, Uuid::new_v4()));
+        assert!(editing_wearable(&shape, &clothing, &physics, shirt));
+        assert!(!editing_wearable(&shape, &clothing, &physics, neck));
+        let mut suspended = shape.draft.take().unwrap();
+        suspended.item = world.inventory.items[&shirt].clone();
+        clothing.loading = None;
+        clothing.draft = Some(suspended);
+        clothing.suspended_for_shape = true;
+        assert!(editing_wearable(&shape, &clothing, &physics, shirt));
+        assert!(!editing_wearable(&shape, &clothing, &physics, body));
+    }
+
+    #[test]
+    fn loading_protects_the_item_not_its_shared_asset_or_an_empty_editor() {
+        let mut shape = crate::shape_editor::State::default();
+        let clothing = crate::wearable_editor::State::default();
+        let mut physics = crate::physics_editor::State::default();
+        let [a, b, asset] = [1, 2, 3].map(Uuid::from_u128);
+        shape.open = true;
+        assert!(!editing_wearable(&shape, &clothing, &physics, a));
+        shape.loading = Some((a, asset));
+        physics.loading = Some((b, asset));
+        assert!(editing_wearable(&shape, &clothing, &physics, a));
+        assert!(editing_wearable(&shape, &clothing, &physics, b));
+        assert!(!editing_wearable(&shape, &clothing, &physics, asset));
+        shape.loading = None;
+        assert!(!editing_wearable(&shape, &clothing, &physics, a));
+    }
 
     #[test]
     fn outfit_reply_must_match_and_cannot_overwrite_a_refusal() {

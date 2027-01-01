@@ -77,9 +77,7 @@ fn write_access(app: &App, item: &InvItem) -> Result<(), &'static str> {
     if !app.mcp.shape_access {
         return Err("shape_access_disabled");
     }
-    if wardrobe::busy(app) {
-        return Err("user_editing_appearance");
-    }
+    wardrobe::check_write(app, item.id)?;
     let w = &app.world;
     if !app.demo && !w.inventory_writable() {
         return Err("inventory_not_ready");
@@ -153,6 +151,17 @@ fn sliders(draft: &Draft, editable: bool) -> Vec<Value> {
                "low":low,"high":high,"active":active,"editable":editable && active})
         })
         .collect()
+}
+
+fn inspect_shape(app: &App, item: &InvItem, draft: &Draft) -> Step {
+    let editable = copy_access(app, item).is_ok();
+    let asset = actions::asset_uuid_shown(&app.world.inventory, item.asset_id)
+        .then_some(item.asset_id)
+        .filter(|id| !id.is_nil());
+    Step::Finish(json!({"ok":true, "item":item.id,"name":item.name,"asset":asset,
+        "sex":if sex(draft)==2 {"male"} else {"female"}, "editable":editable,
+        "user_editing":wardrobe::editing(app,item.id),"unsaved_changes":draft.dirty(),
+        "copy":draft.can_copy(&app.world),"sliders":sliders(draft,editable)}))
 }
 
 fn adjust(draft: &mut Draft, changes: &[Slider]) -> Result<Vec<Value>, &'static str> {
@@ -232,11 +241,10 @@ impl Change {
     pub(super) fn poll(&mut self, app: &mut App) -> Result<Step, String> {
         // Only a request that has never dispatched can be retried. After a
         // Save As, a competing editor leaves the new item in inventory.
-        if matches!(self.stage, Stage::Start) && !matches!(self.action, Action::Shape) && wardrobe::busy(app) {
-            return Err("user_editing".into());
-        }
+        let starting = matches!(self.stage, Stage::Start);
         match self.advance(app) {
             Ok(step) => Ok(step),
+            Err(reason @ ("user_editing" | "outfit_busy")) if starting => Err(reason.into()),
             Err(reason) => {
                 // Preserve both IDs on partial failures, including a save
                 // that succeeded while a manual outfit edit took priority.
@@ -283,6 +291,14 @@ impl Change {
                 }
                 if matches!(self.action, Action::AdjustShape { .. }) {
                     copy_access(app, &item)?;
+                } else if let Some(preview) = app
+                    .shape_ui
+                    .draft
+                    .as_ref()
+                    .filter(|d| d.item.id == item.id && d.item.asset_id == item.asset_id)
+                {
+                    // Read the visible sliders directly. Do not load, save or reset the user's draft.
+                    return Ok(inspect_shape(app, &item, preview));
                 }
                 if app.demo {
                     self.stage = Stage::Loaded(demo_data(app, &item));
@@ -312,13 +328,7 @@ impl Change {
                     changes, name, dry_run, ..
                 } = &self.action
                 else {
-                    let editable = copy_access(app, item).is_ok();
-                    let asset = actions::asset_uuid_shown(&app.world.inventory, item.asset_id)
-                        .then_some(item.asset_id)
-                        .filter(|id| !id.is_nil());
-                    return Ok(Step::Finish(json!({"ok":true, "item":item.id,"name":item.name,"asset":asset,
-                        "sex":if sex(&draft)==2 {"male"} else {"female"}, "editable":editable,
-                        "copy":draft.can_copy(&app.world),"sliders":sliders(&draft,editable)})));
+                    return Ok(inspect_shape(app, item, &draft));
                 };
                 copy_access(app, old)?;
                 self.report["changes"] = json!(adjust(&mut draft, changes)?);
@@ -397,6 +407,7 @@ impl Change {
     fn wear(&mut self, app: &mut App, target: InvItem, dry_run: bool) -> Result<Step, &'static str> {
         let original = self.original.as_ref().ok_or("missing_shape")?;
         write_access(app, original)?;
+        wardrobe::check_write(app, target.id)?;
         if !can_wear(&app.world, target.id) {
             return Err("shape_wear_restricted");
         }

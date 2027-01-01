@@ -264,10 +264,24 @@ an object can trigger its scripts.
   Check `appearance_new` and `look_complete` separately for rendering.
   If a change is unconfirmed, inspect the outfit before retrying.
 
+An editor protects the item being edited. For example, you can add or
+remove a neck attachment while the shape editor is open. The shape stays
+readable and changes to that shape wait or return `user_editing`. A link
+and the item it points to have the same protection. Editing an attachment
+protects its whole linkset, including edits to its scripts or notecards.
+
+Check `user_editing` on individual inventory and worn rows. A pending save
+or outfit update can briefly block all outfit changes with `outfit_busy`.
+This is what `busy` on `aurora_worn` describes. Reads remain available
+under the usual permissions. Both conditions support `wait_until_free_ms`
+on outfit writes before dispatch.
+
 ### Shape backup and restore
 
 Read `aurora_shape` for the current inventory `item`, active sliders,
-labels, endpoints and absolute values from 0 to 100. Editing requires
+labels, endpoints and absolute values from 0 to 100. When the matching
+shape is open, the values reflect the visible draft. Check `unsaved_changes`
+before treating them as saved values. Editing requires
 an owned, copyable, modifiable shape. For example, preview changing
 height with `aurora_adjust_shape` using the current item's UUID.
 

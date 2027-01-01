@@ -537,6 +537,12 @@ fn wearables(inv: &crate::world::inventory::Inventory, outfit: Uuid) -> Vec<Uuid
 }
 
 impl App {
+    pub(super) fn outfit_batch_changing(&self) -> bool {
+        self.outfit_batch
+            .as_ref()
+            .is_some_and(|b| matches!(b.phase, Phase::Running { .. } | Phase::Restoring { .. }))
+    }
+
     /// The batch portraits' window over these outfits (ours, in the
     /// showcase's order), chosen from `folder` when the showcase was
     /// filtered to one; the one running is brought back.

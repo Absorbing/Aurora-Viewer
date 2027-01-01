@@ -286,6 +286,14 @@ pub struct State {
 }
 
 impl State {
+    pub(crate) fn creating_layer(&self) -> bool {
+        self.creating.is_some()
+    }
+
+    pub(crate) fn editing_item(&self) -> Option<Uuid> {
+        self.edit_when_worn
+    }
+
     pub fn open_item(&mut self, world: &mut World, item: Uuid) -> Option<NetCommand> {
         if self.draft.as_ref().is_some_and(|d| d.pending.is_some() || d.dirty()) {
             self.open = true;

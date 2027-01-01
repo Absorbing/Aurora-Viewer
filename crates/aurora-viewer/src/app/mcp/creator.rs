@@ -136,6 +136,9 @@ impl State {
                 json!({"ok":true,"item":id,"next_owner":permissions(it.next_owner_mask)}),
             ));
         };
+        if super::wardrobe::editing(app, actions::original(inv, id).unwrap_or(id)) {
+            return Err("user_editing".into());
+        }
         if it.owner != app.world.agent_id
             || !actions::mutable(inv, id)
             || !actions::next_owner_editable(it)

@@ -67,7 +67,7 @@ enum Landing {
 /// The drag of a clothing row.
 #[derive(Default)]
 pub(super) struct Drag {
-    from: Option<Uuid>,
+    pub(super) from: Option<Uuid>,
     rows: Vec<Row>,
     /// The pointer's last position: it may leave the window before the
     /// button is let go.

@@ -667,7 +667,6 @@ impl App {
         } else {
             // Only wait before dispatch. A partially sent change is never replayed.
             let free = job.wait_free.take();
-            let outfit = matches!(job.work, Work::Wardrobe(_) | Work::Shape(_));
             match &mut job.work {
                 Work::Worn(offset) => worn::list(self, *offset),
                 Work::AttachmentPoints => worn::points(self),
@@ -690,7 +689,7 @@ impl App {
                 Work::Burst(burst) => burst.poll(self),
             }
             .unwrap_or_else(|reason| {
-                if outfit && reason == "user_editing" && free.is_some_and(|limit| job.began.elapsed() < limit) {
+                if matches!(reason.as_str(), "user_editing" | "outfit_busy") && free.is_some_and(|limit| job.began.elapsed() < limit) {
                     job.wait_free = free;
                     Step::Wait
                 } else {

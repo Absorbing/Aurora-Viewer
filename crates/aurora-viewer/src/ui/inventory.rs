@@ -1433,6 +1433,26 @@ impl InventoryUi {
         }
     }
 
+    /// An open editor owns its target, including a link to the same item.
+    /// Merely highlighting a row in an inventory window doesn't count.
+    pub(crate) fn editing_item(&self, inv: &Inventory, item: Uuid) -> bool {
+        let matches = |id| id == item || rules::original(inv, id) == Some(item);
+        let in_dialog = match &self.dialog {
+            Some(EditDialog::Properties(id)) => matches(*id),
+            Some(EditDialog::Delete { ids, .. } | EditDialog::DetachDelete(ids)) => ids.iter().copied().any(matches),
+            Some(EditDialog::ReplaceLinks(picker)) => matches(picker.old) || picker.selected.is_some_and(matches),
+            _ => false,
+        };
+        in_dialog
+            || self.rename.as_ref().is_some_and(|rename| matches(rename.id))
+            || self.thumbnail.item.is_some_and(matches)
+            || self.detach_delete.as_ref().is_some_and(|pending| pending.takes_off(&[item]))
+            || self
+                .windows
+                .iter()
+                .any(|window| window.open && window.state.editing_item(inv, item))
+    }
+
     /// A request from another window must not replace an inventory confirmation
     /// or race an inventory mutation already in flight.
     pub(crate) fn external_edit_ready(&self) -> bool {

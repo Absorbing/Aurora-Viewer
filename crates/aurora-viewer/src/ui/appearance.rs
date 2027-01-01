@@ -234,6 +234,10 @@ struct Shown {
 }
 
 impl AppearanceUi {
+    pub(crate) fn dragged_layer(&self) -> Option<Uuid> {
+        self.layers.from.filter(|_| self.editing && !self.adding)
+    }
+
     fn list_view(&self) -> ListView {
         if self.editing {
             if self.adding {
