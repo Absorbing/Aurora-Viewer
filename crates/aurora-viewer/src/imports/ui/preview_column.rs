@@ -146,6 +146,47 @@ pub(super) fn show(
     }
 }
 
+/// Keep the caption separate from the code viewport so long lines can scroll
+/// without crossing the script statistics.
+pub(super) fn script(ui: &mut egui::Ui, p: &Palette, scripts: &mut crate::app::script_import::Importer, expanded: &mut bool, busy: bool) {
+    let full = ui.available_rect_before_wrap();
+    let (body, footer) = full.split_top_bottom_at_y(full.bottom() - CAPTION - 14.0);
+    ui.painter()
+        .rect_filled(full, ui.visuals().window_corner_radius, crate::ui::object_stage::ground_color(p));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("script_preview")
+            .max_rect(body.shrink2(Vec2::new(12.0, 8.0))),
+    );
+    child.set_clip_rect(body.intersect(ui.clip_rect()));
+    if busy {
+        child.disable();
+    }
+    scripts.preview(&mut child, p, expanded);
+    if let Some(draft) = scripts.drafts.get(scripts.active) {
+        let caption = Caption {
+            figures: [
+                (
+                    aurora_i18n::number(draft.lines as f64, 0),
+                    aurora_i18n::tr!("lsl-figure-lines").to_owned(),
+                    false,
+                ),
+                (
+                    aurora_i18n::tr!("import-free").to_owned(),
+                    aurora_i18n::tr!("import-figure-fee").to_owned(),
+                    false,
+                ),
+                (
+                    aurora_i18n::number(draft.source.len() as f64, 0),
+                    aurora_i18n::tr!("lsl-figure-bytes").to_owned(),
+                    false,
+                ),
+            ],
+        };
+        paint_figures(ui, p, footer, footer.top() + 4.0, &caption, false);
+    }
+}
+
 /// The caption over the stage's foot, as the AO window's preview has: the
 /// item's three figures (the land impact and fee of a mesh once
 /// calculated…). It took the place
@@ -160,8 +201,11 @@ struct Caption {
 const CAPTION: f32 = 40.0;
 
 fn paint_caption(ui: &egui::Ui, p: &Palette, rect: egui::Rect, top: f32, caption: &Caption) {
+    paint_figures(ui, p, rect, top, caption, ground(ui, p).1);
+}
+
+fn paint_figures(ui: &egui::Ui, p: &Palette, rect: egui::Rect, top: f32, caption: &Caption, light: bool) {
     let left = rect.left() + 18.0;
-    let (_, light) = ground(ui, p);
     let (ink, muted) = if light {
         (p.bar, p.bar.lerp_to_gamma(p.muted, 0.35))
     } else {

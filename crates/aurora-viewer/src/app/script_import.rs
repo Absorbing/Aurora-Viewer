@@ -35,21 +35,23 @@ pub(crate) fn is_lsl(path: &Path) -> bool {
 
 pub(crate) struct Draft {
     pub(crate) id: Uuid,
+    pub(crate) uploaded: Option<Uuid>,
     pub(crate) selected: bool,
     issues: Vec<lint::Issue>,
     result: Option<(String, Vec<String>)>,
     colors: ImportHighlighter,
     pub(crate) file: String,
     pub(crate) name: String,
-    description: String,
-    path: PathBuf,
+    pub(crate) description: String,
+    pub(crate) path: PathBuf,
     original: String,
-    watch: bool,
-    source: String,
+    pub(crate) watch: bool,
+    pub(crate) source: String,
+    pub(crate) lines: usize,
 }
 
 impl Draft {
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         actions::clean_name(&self.name).is_ok_and(|name| name == self.name.trim() && name.len() <= 255)
             && self.description.len() <= 127
             && !self.description.chars().any(|c| c.is_control() || c == '|')
@@ -66,6 +68,7 @@ impl Draft {
         let source = super::script_watch::read_local(&path).map_err(|_| invalid())?;
         Ok(Self {
             id: Uuid::new_v4(),
+            uploaded: None,
             selected: true,
             issues: lint::check(&source),
             result: None,
@@ -75,6 +78,7 @@ impl Draft {
             description: String::new(),
             path,
             original: source.clone(),
+            lines: source.lines().count(),
             watch: false,
             source,
         })
@@ -82,12 +86,12 @@ impl Draft {
 }
 
 #[derive(Clone, Copy)]
-struct Options {
-    preprocess: bool,
-    folder: Uuid,
-    rights: Rights,
-    compile: CompileTarget,
-    edit: bool,
+pub(crate) struct Options {
+    pub(crate) preprocess: bool,
+    pub(crate) folder: Uuid,
+    pub(crate) rights: Rights,
+    pub(crate) compile: CompileTarget,
+    pub(crate) edit: bool,
 }
 
 struct Pending {
@@ -111,7 +115,7 @@ pub(crate) struct Importer {
     pub(crate) active: usize,
     batch: usize,
     pub(crate) focused: bool,
-    settings: Option<Options>,
+    pub(crate) settings: Option<Options>,
     queue: VecDeque<(Uuid, Options)>,
     pending: Option<Pending>,
 }
@@ -385,6 +389,9 @@ impl App {
             .collect();
         self.imports.scripts.result(pending.draft, status, errors);
         let id = item.id;
+        if let Some(d) = self.imports.scripts.drafts.iter_mut().find(|d| d.id == pending.draft) {
+            d.uploaded = Some(id);
+        }
         let name = item.name.clone();
         if self.demo {
             let target = ScriptTarget {
@@ -562,100 +569,63 @@ impl Importer {
         true
     }
 
-    pub(crate) fn settings(&mut self, ui: &mut egui::Ui, p: &Palette, inv: &Inventory) {
-        let s = self;
-        let busy = s.busy();
-        let Some(folder) = actions::system(inv, 10) else { return };
-        let Some(options) = s.settings.as_mut() else { return };
-        let Some(draft) = s.drafts.get_mut(s.active) else { return };
-        ui.add_enabled_ui(!busy, |ui| {
-            ui.push_id(draft.id, |ui| {
-                ui.label(RichText::new(&draft.file).size(16.).strong());
-                ui.label(tr!("common-name"));
-                field(ui, &mut draft.name, 63, tr!("import-name-help"));
-                ui.label(tr!("common-description"));
-                field(ui, &mut draft.description, 127, tr!("import-description-hint"));
-                widgets::checkbox(ui, p, &mut draft.watch, tr!("lsl-import-watch")).on_hover_text(draft.path.display().to_string());
-            });
-            ui.add_space(10.);
-            ui.label(RichText::new(tr!("lsl-import-options")).size(15.).strong());
-            ui.add_space(4.);
-            destination(ui, p, inv, &mut options.folder, folder);
-            ui.horizontal_wrapped(|ui| {
-                for (target, label) in [
-                    (CompileTarget::Mono, tr!("script-target-mono")),
-                    (CompileTarget::Lsl2, tr!("script-target-lsl2")),
-                    (CompileTarget::LslLuau, tr!("script-target-lsl-luau")),
-                ] {
-                    widgets::radio_value(ui, p, &mut options.compile, target, label).on_hover_text(tr!("script-target-hint"));
-                }
-            });
-            ui.add_space(5.);
-            ui.label(RichText::new(tr!("import-next-owner")).color(p.muted));
-            let rights = &mut options.rights;
-            ui.horizontal_wrapped(|ui| {
-                widgets::checkbox(ui, p, &mut rights.modify, tr!("common-modify"));
-                widgets::checkbox(ui, p, &mut rights.copy, tr!("common-copy"));
-                if !rights.copy {
-                    rights.transfer = true;
-                }
-                ui.add_enabled_ui(rights.copy, |ui| {
-                    widgets::checkbox(ui, p, &mut rights.transfer, tr!("common-transfer"));
-                });
-            });
-            ui.horizontal_wrapped(|ui| {
-                widgets::checkbox(ui, p, &mut rights.share_group, tr!("import-share-group"));
-                widgets::checkbox(ui, p, &mut rights.everyone_copy, tr!("import-everyone-copy"));
-            });
-            ui.add_space(6.);
-            widgets::checkbox(ui, p, &mut options.preprocess, tr!("script-preferences-preprocessor"));
-            widgets::checkbox(ui, p, &mut options.edit, tr!("lsl-import-edit"));
-        });
-        ui.add_space(12.);
-        ui.label(RichText::new(tr!("lsl-import-policy")).color(p.muted));
-        if !draft.valid() {
-            ui.colored_label(p.amber, tr!("lsl-import-metadata"));
-        }
-        if !actions::destination(inv, options.folder) {
-            ui.colored_label(p.amber, tr!("common-folder-not-found"));
-        }
-    }
-
     pub(crate) fn preview(&mut self, ui: &mut egui::Ui, p: &Palette, expanded: &mut bool) {
         let busy = self.busy();
         let Some(d) = self.drafts.get_mut(self.active) else { return };
         let id = ui.scope_id().with(d.id);
         let mut jump = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(tr!("lsl-import-preview")).strong());
-            ui.label(
-                RichText::new(tr!("lsl-import-lines", lines = d.source.lines().count(), bytes = d.source.len()))
-                    .small()
-                    .color(p.muted),
-            );
-            if ui.button(if *expanded { tr!("lsl-contract") } else { tr!("lsl-expand") }).clicked() {
+        ui.horizontal(|ui| {
+            if let Some(icon) = ui::icons::global("code") {
+                ui.add(egui::Image::new((icon.id(), vec2(18., 18.))).tint(p.violet_light));
+            }
+            // Reserve a fixed hit target even at the narrowest preview width.
+            let width = (ui.available_width() - 26. - ui.spacing().item_spacing.x).max(0.);
+            ui.allocate_ui_with_layout(vec2(width, 26.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(tr!("lsl-import-preview")).strong()).truncate());
+            });
+            let (icon, hint) = if *expanded {
+                ("arrows-minimize", tr!("lsl-contract"))
+            } else {
+                ("arrows-maximize", tr!("lsl-expand"))
+            };
+            if widgets::icon_button_sized(ui, p, icon, hint, true, 26.) {
                 *expanded = !*expanded;
             }
         });
-        let (label, color) = d.status(p);
-        ui.colored_label(color, label);
+        ui.add_space(3.);
         if !d.issues.is_empty() || d.result.as_ref().is_some_and(|(_, errors)| !errors.is_empty()) {
-            crate::ui::scroll_area::ScrollArea::vertical()
+            ui::scroll_area::ScrollArea::vertical()
                 .id_salt((id, "issues"))
-                .max_height(95.)
+                .max_height((ui.available_height() * 0.25).min(108.))
                 .show(ui, |ui| {
+                    let mut diagnostic = |text: &str, color, location: Option<(usize, usize)>| {
+                        ui.horizontal_top(|ui| {
+                            widgets::status_dot(ui, color);
+                            let label = egui::Label::new(RichText::new(text).color(color)).wrap();
+                            if location.is_some() {
+                                if ui
+                                    .add(label.sense(egui::Sense::click()))
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    jump = location;
+                                }
+                            } else {
+                                ui.add(label);
+                            }
+                        });
+                    };
                     for item in &d.issues {
-                        let label =
-                            RichText::new(format!("{}  {}", item.line, item.message)).color(if item.error { p.danger } else { p.amber });
-                        if ui.selectable_label(false, label).clicked() {
-                            jump = Some((item.line - 1, 0));
-                        }
+                        let color = if item.error { p.danger } else { p.amber };
+                        diagnostic(
+                            &format!("{}  {}", item.line, item.message),
+                            color,
+                            Some((item.line.saturating_sub(1), 0)),
+                        );
                     }
                     if let Some((_, errors)) = &d.result {
-                        for e in errors {
-                            if ui.selectable_label(false, RichText::new(e).color(p.danger)).clicked() {
-                                jump = editing::error_location(e);
-                            }
+                        for error in errors {
+                            diagnostic(error, p.danger, editing::error_location(error));
                         }
                     }
                 });
@@ -666,96 +636,78 @@ impl Importer {
         }
         let settings = &self.editor;
         let font = egui::FontId::monospace(settings.font_size.clamp(8., 32.));
-        crate::ui::scroll_area::ScrollArea::both()
-            .id_salt((id, "code"))
-            .auto_shrink([false, false])
-            .show_viewport(ui, |ui, viewport| {
-                ui.horizontal_top(|ui| {
-                    let (gutter, _) = ui.allocate_exact_size(vec2(44., 1.), egui::Sense::hover());
-                    let mut layout = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _: f32| {
-                        let mut job = d.colors.custom(text.as_str(), p, font.clone(), settings, "", false, false, false);
-                        job.wrap.max_width = f32::INFINITY;
-                        ui.fonts_mut(|f| f.layout_job(job))
-                    };
-                    let out = egui::TextEdit::multiline(&mut d.source)
-                        .id(id)
-                        .code_editor()
-                        .interactive(!busy)
-                        .layouter(&mut layout)
-                        .desired_width(f32::INFINITY)
-                        .min_size(vec2(0., viewport.height()))
-                        .frame(egui::Frame::NONE)
-                        .show(ui);
-                    if out.response.changed() {
-                        if d.result.take().is_some() {
-                            d.selected = true;
-                        }
-                        d.issues = lint::check(&d.source);
-                    }
-                    if jump.is_some() {
-                        let rect = out
-                            .galley
-                            .pos_from_cursor(editing::cursor(ui.ctx(), id).primary)
-                            .translate(out.galley_pos.to_vec2());
-                        ui.scroll_to_rect(rect, Some(egui::Align::Center));
-                    }
-                    for (i, row) in out.galley.rows.iter().enumerate() {
-                        let y = out.galley_pos.y + row.pos.y;
-                        if y > ui.clip_rect().bottom() {
-                            break;
-                        }
-                        if y + row.height() >= ui.clip_rect().top() {
-                            ui.painter().text(
-                                egui::pos2(gutter.right() - 4., y),
-                                egui::Align2::RIGHT_TOP,
-                                (i + 1).to_string(),
-                                font.clone(),
-                                p.muted,
-                            );
-                        }
-                    }
-                });
+        let border = widgets::divider_stroke(p);
+        egui::Frame::new()
+            .fill(p.field)
+            .stroke(border)
+            .corner_radius(ui.visuals().widgets.inactive.corner_radius)
+            .inner_margin(egui::Margin {
+                left: 1,
+                right: 4,
+                top: 7,
+                bottom: 7,
+            })
+            .show(ui, |ui| {
+                ui::scroll_area::ScrollArea::both()
+                    .id_salt((id, "code"))
+                    .auto_shrink([false, false])
+                    .show_viewport(ui, |ui, viewport| {
+                        ui.horizontal_top(|ui| {
+                            let digits = d.lines.max(100).ilog10() + 1;
+                            let gutter_width = font.size * 0.62 * digits as f32 + 16.;
+                            let (gutter, _) = ui.allocate_exact_size(vec2(gutter_width, 1.), egui::Sense::hover());
+                            let clip = ui.clip_rect();
+                            let band = egui::Rect::from_x_y_ranges(gutter.x_range(), clip.y_range());
+                            ui.painter().rect_filled(band, 0., p.field.lerp_to_gamma(p.panel, 0.45));
+                            ui.painter().vline(gutter.right(), clip.y_range(), border);
+                            let mut layout = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _: f32| {
+                                let mut job = d.colors.custom(text.as_str(), p, font.clone(), settings, "", false, false, false);
+                                job.wrap.max_width = f32::INFINITY;
+                                ui.fonts_mut(|f| f.layout_job(job))
+                            };
+                            let out = egui::TextEdit::multiline(&mut d.source)
+                                .id(id)
+                                .code_editor()
+                                .interactive(!busy)
+                                .layouter(&mut layout)
+                                .desired_width(f32::INFINITY)
+                                .min_size(vec2(0., viewport.height()))
+                                .frame(egui::Frame::NONE)
+                                .show(ui);
+                            if out.response.changed() {
+                                d.lines = d.source.lines().count();
+                                d.uploaded = None;
+                                if d.result.take().is_some() {
+                                    d.selected = true;
+                                }
+                                d.issues = lint::check(&d.source);
+                            }
+                            if jump.is_some() {
+                                let rect = out
+                                    .galley
+                                    .pos_from_cursor(editing::cursor(ui.ctx(), id).primary)
+                                    .translate(out.galley_pos.to_vec2());
+                                ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                            }
+                            for (i, row) in out.galley.rows.iter().enumerate() {
+                                let y = out.galley_pos.y + row.pos.y;
+                                if y > ui.clip_rect().bottom() {
+                                    break;
+                                }
+                                if y + row.height() >= ui.clip_rect().top() {
+                                    ui.painter().text(
+                                        egui::pos2(gutter.right() - 8., y),
+                                        egui::Align2::RIGHT_TOP,
+                                        (i + 1).to_string(),
+                                        font.clone(),
+                                        p.muted_dim,
+                                    );
+                                }
+                            }
+                        });
+                    });
             });
     }
-}
-
-fn field(ui: &mut egui::Ui, text: &mut String, limit: usize, hint: &str) {
-    widgets::restricted_text_field(ui, true, text, widgets::TextPolicy::PrintableNoPipe, |b, ui| {
-        egui::TextEdit::singleline(b)
-            .margin(egui::Margin::symmetric(8, 6))
-            .desired_width(ui.available_width())
-            .hint_text(hint)
-            .char_limit(limit)
-    });
-}
-
-fn destination(ui: &mut egui::Ui, p: &Palette, inv: &Inventory, selected: &mut Uuid, scripts: Uuid) {
-    let current = *selected;
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(tr!("import-dest-folder")).color(p.muted));
-        let label = ui::inventory::folder_name(inv, current);
-        let response = ui.add(egui::Button::new(label).truncate());
-        ui::menu::dropdown(&response, p, egui::PopupCloseBehavior::CloseOnClick, |ui| {
-            ui.set_min_width(230.);
-            if current != scripts && ui::menu::item(ui, p, "code", tr!("lsl-import-open-folder")) {
-                *selected = scripts;
-            }
-            if let Some(parent) = inv.folders.get(&current).map(|f| f.info.parent)
-                && actions::destination(inv, parent)
-                && ui::menu::item(ui, p, "arrow-back-up", &ui::inventory::folder_name(inv, parent))
-            {
-                *selected = parent;
-            }
-            let order = ui::inventory::view::picker_order(ui.ctx(), inv);
-            crate::ui::scroll_area::ScrollArea::vertical().max_height(220.).show(ui, |ui| {
-                for &id in order.children(current) {
-                    if actions::destination(inv, id) && ui::menu::item(ui, p, "folder-filled", &ui::inventory::folder_name(inv, id)) {
-                        *selected = id;
-                    }
-                }
-            });
-        });
-    });
 }
 
 #[cfg(test)]
@@ -777,10 +729,11 @@ mod tests {
         let theme = crate::theme::Theme::default();
         theme.apply(&ctx, 1.);
         let mut expanded = false;
-        for events in [Vec::new(), vec![egui::Event::Text("}".to_string())]] {
+        importer.drafts[0].uploaded = Some(Uuid::new_v4());
+        for (width, events) in [(240., Vec::new()), (500., vec![egui::Event::Text("}".to_string())])] {
             let mut output = ctx.run_ui(
                 egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(510., 480.))),
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 480.))),
                     events,
                     ..Default::default()
                 },
@@ -797,6 +750,8 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         assert_eq!(saved, source);
         assert_eq!(importer.drafts[0].source, format!("{source}}}"));
+        assert_eq!(importer.drafts[0].lines, 1);
+        assert_eq!(importer.drafts[0].uploaded, None);
         assert!(importer.drafts[0].ready());
     }
 

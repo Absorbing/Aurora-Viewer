@@ -2561,3 +2561,89 @@ fn unified_import_script_only_queue_opens_preview_and_has_no_fee() {
     assert!(has_text(&output, aurora_i18n::tr!("lsl-import-preview")));
     assert_eq!(f.imports.total(&f.imports.demo_prices()), Some(0));
 }
+
+fn script_studio() -> Fixture {
+    use aurora_net::inventory::InvFolder;
+    let mut f = Fixture::new();
+    let (root, scripts, folder) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    f.world.inventory.root = root;
+    f.world.inventory.created_folders(vec![
+        InvFolder {
+            id: root,
+            name: "Inventory".into(),
+            type_default: 8,
+            ..Default::default()
+        },
+        InvFolder {
+            id: scripts,
+            parent: root,
+            name: "Scripts".into(),
+            type_default: 10,
+            ..Default::default()
+        },
+        InvFolder {
+            id: folder,
+            parent: scripts,
+            name: "Cab controls".into(),
+            type_default: -1,
+            ..Default::default()
+        },
+    ]);
+    f.imports.scripts.settings = Some(crate::app::script_import::Options {
+        preprocess: false,
+        folder,
+        rights: Default::default(),
+        compile: aurora_net::scripts::CompileTarget::Mono,
+        edit: false,
+    });
+    let id = f.queue_lsl("Drive");
+    f.settle();
+    f.click_row(id);
+    assert!(f.imports.scripts.valid_batch(&f.world.inventory));
+    f
+}
+
+#[test]
+fn unified_import_script_settings_show_the_destination_and_edit_script_rights() {
+    let mut f = script_studio();
+    let output = f.settle();
+    for label in [
+        aurora_i18n::tr!("import-checks"),
+        aurora_i18n::tr!("lsl-import-options"),
+        aurora_i18n::tr!("import-in-inventory"),
+        aurora_i18n::tr!("import-dest-folder"),
+        aurora_i18n::tr!("import-next-owner"),
+    ] {
+        assert!(has_text(&output, label), "missing script setting {label}");
+    }
+    assert!(
+        output
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("Cab controls")))
+    );
+    let before = f.imports.scripts.settings.unwrap();
+    let copy = text_position(&output, aurora_i18n::tr!("common-copy-2"));
+    f.click_at(copy + Vec2::splat(5.0));
+    let after = f.imports.scripts.settings.unwrap();
+    assert_ne!(after.rights.copy, before.rights.copy);
+    assert_eq!(after.folder, before.folder);
+    assert_eq!(after.compile, before.compile);
+}
+
+#[test]
+fn unified_import_script_row_and_preview_show_the_script_metrics_at_compact_width() {
+    let mut f = script_studio();
+    let output = f.settle();
+    let row = aurora_i18n::tr!("lsl-import-row", lines = 1);
+    assert!(has_text(&output, &row));
+    widgets::size_floater(&f.ctx, WINDOW, Vec2::new(super::studio::MIN_SIZE.x, 700.0));
+    let output = f.settle();
+    let preview = f.rect("import_preview_column");
+    for key in ["lsl-figure-lines", "import-figure-fee", "lsl-figure-bytes"] {
+        let label = aurora_i18n::text(key).to_uppercase();
+        assert!(preview.contains(text_position(&output, &label)), "{label} outside script preview");
+    }
+    assert!(has_text(&output, aurora_i18n::tr!("lsl-import-preview")));
+    assert!(has_text(&output, aurora_i18n::tr!("lsl-import-options")));
+}

@@ -1277,7 +1277,17 @@ lsl-contract = Réduire
 lsl-expand = Agrandir l’éditeur
 lsl-import-choose = Choisir les scripts
 lsl-import-policy = Chaque fichier crée un script. Les scripts existants restent inchangés.
-lsl-import-options = Options pour tous les fichiers
+lsl-import-options = Paramètres des scripts
+lsl-import-scope = Pour tous les scripts de cet import
+lsl-import-row = LSL · { $lines ->
+    [one] { $lines } ligne
+   *[other] { $lines } lignes
+    }
+lsl-runtime = Moteur d’exécution
+lsl-watch-title = Surveiller le fichier local
+lsl-figure-lines = Lignes
+lsl-figure-bytes = Octets source
+lsl-import-review = Vérifiez les messages dans l’aperçu du code avant l’import.
 lsl-import-edit = Ouvrir dans l’éditeur après l’envoi
 lsl-import-unavailable = Une session active et l’accès au dossier Scripts sont nécessaires.
 lsl-import-invalid = Choisissez un fichier .lsl UTF-8 non vide de 1 Mio maximum.
@@ -1285,7 +1295,13 @@ lsl-import-limit = Importez jusqu’à 16 scripts à la fois.
 lsl-import-metadata = Saisissez un nom valide (63 caractères maximum) et une description de 127 octets maximum.
 lsl-import-placeholder = Un élément a été créé, mais son contenu n’a pas été confirmé. Vérifiez l’inventaire avant de réessayer.
 lsl-import-failed = Source enregistrée avec des erreurs de compilation
-lsl-import-lines = { $lines } lignes  ·  { $bytes } octets
+lsl-import-lines = { $lines ->
+    [one] { $lines } ligne
+   *[other] { $lines } lignes
+    } · { $bytes ->
+    [one] { $bytes } octet
+   *[other] { $bytes } octets
+    }
 lsl-import-open-folder = Utiliser le dossier Scripts
 lsl-import-preview = Aperçu du code
 import-menu-options = Options d'import

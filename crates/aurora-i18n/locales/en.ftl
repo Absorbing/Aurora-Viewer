@@ -1277,7 +1277,17 @@ lsl-contract = Restore
 lsl-expand = Expand editor
 lsl-import-choose = Choose scripts
 lsl-import-policy = Each file creates a new script. Existing scripts stay unchanged.
-lsl-import-options = Settings for all files
+lsl-import-options = Script settings
+lsl-import-scope = For all scripts in this batch
+lsl-import-row = LSL · { $lines ->
+    [one] { $lines } line
+   *[other] { $lines } lines
+    }
+lsl-runtime = Runtime
+lsl-watch-title = Watch local file
+lsl-figure-lines = Lines
+lsl-figure-bytes = Source bytes
+lsl-import-review = Check the messages in the source preview before uploading.
 lsl-import-edit = Open in the editor after upload
 lsl-import-unavailable = Import requires an active session and access to Scripts.
 lsl-import-invalid = Choose a nonempty UTF-8 .lsl file up to 1 MiB.
@@ -1285,7 +1295,13 @@ lsl-import-limit = Import up to 16 scripts at a time.
 lsl-import-metadata = Enter a valid name (up to 63 characters) and a description of up to 127 bytes.
 lsl-import-placeholder = An item was created, but the source was not confirmed. Check it in inventory before retrying.
 lsl-import-failed = Source saved with compiler errors
-lsl-import-lines = { $lines } lines  ·  { $bytes } bytes
+lsl-import-lines = { $lines ->
+    [one] { $lines } line
+   *[other] { $lines } lines
+    } · { $bytes ->
+    [one] { $bytes } byte
+   *[other] { $bytes } bytes
+    }
 lsl-import-open-folder = Use Scripts folder
 lsl-import-preview = Source preview
 import-menu-options = Import options

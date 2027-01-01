@@ -27,6 +27,7 @@
 //! separate calculate and upload steps): this module only lays them out.
 
 use super::*;
+mod scripts;
 
 /// The queue column, the least the middle keeps, and the preview's default
 /// and least width.
@@ -287,20 +288,15 @@ pub(super) fn show(
         {
             let ui = &mut settings;
             let height = ui.available_height();
-            if imports.scripts.focused && imports.tab != Tab::Permissions {
-                crate::ui::scroll_area::ScrollArea::vertical()
-                    .id_salt("script_settings")
-                    .show(ui, |ui| {
-                        if busy {
-                            ui.disable();
-                        }
-                        imports.scripts.settings(ui, p, &world.inventory);
-                    });
-            } else if imports.tab == Tab::Permissions {
+            if imports.tab == Tab::Permissions {
                 defaults_page(ui, p, imports, prefs, busy);
             } else {
                 let mut scroll = crate::ui::scroll_area::ScrollArea::vertical()
-                    .id_salt("import_settings")
+                    .id_salt(if imports.scripts.focused {
+                        "script_settings"
+                    } else {
+                        "import_settings"
+                    })
                     .auto_shrink([false, false])
                     .max_height(height);
                 // demo captures of the lower cards (docs/TESTING.md)
@@ -324,7 +320,11 @@ pub(super) fn show(
                 let output = scroll.show(ui, |ui| {
                     ui.set_max_width((ui.available_width() - ui.spacing().item_spacing.x).max(0.0));
                     // nothing chosen: the window's one message (`empty_message`)
-                    if imports.active.is_some() {
+                    if imports.scripts.focused {
+                        ui.add_enabled_ui(!busy, |ui| {
+                            scripts::settings(ui, p, &mut imports.scripts, &world.inventory, actions)
+                        });
+                    } else if imports.active.is_some() {
                         inspector::details(ui, p, imports, prefs, prices, actions, busy);
                         destination(ui, p, imports, prefs, world, inventory_prefs, busy);
                     }
@@ -383,12 +383,7 @@ pub(super) fn show(
                 .data_mut(|data| data.insert_temp(egui::Id::unique("import_preview_column"), right));
             column(ui, "import_preview_column", right, egui::Margin::ZERO, |ui| {
                 if imports.scripts.focused {
-                    egui::Frame::new().inner_margin(12).show(ui, |ui| {
-                        if busy {
-                            ui.disable();
-                        }
-                        imports.scripts.preview(ui, p, &mut imports.preview_expanded);
-                    });
+                    preview_column::script(ui, p, &mut imports.scripts, &mut imports.preview_expanded, busy);
                 } else {
                     preview_column::show(ui, p, imports, prefs, prices, actions);
                 }
@@ -734,6 +729,20 @@ fn crumbs(imports: &Imports, entry: &Entry, inventory: &crate::world::inventory:
     } else {
         (entry.folder, Vec::new())
     };
+    let mut crumbs = inventory_crumbs(inventory, base);
+    for depth in 0..planned.len() {
+        let id = imports.folders.resolved(&planned[..=depth], inventory);
+        crumbs.push(Crumb {
+            id,
+            name: planned[depth].clone(),
+            new: id.is_none(),
+            planned: true,
+        });
+    }
+    crumbs
+}
+
+fn inventory_crumbs(inventory: &crate::world::inventory::Inventory, base: Uuid) -> Vec<Crumb> {
     let mut crumbs: Vec<Crumb> = crate::world::inventory::actions::ancestors(inventory, base)
         .filter(|id| inventory.folders.contains_key(id))
         .map(|id| Crumb {
@@ -744,15 +753,6 @@ fn crumbs(imports: &Imports, entry: &Entry, inventory: &crate::world::inventory:
         })
         .collect();
     crumbs.reverse();
-    for depth in 0..planned.len() {
-        let id = imports.folders.resolved(&planned[..=depth], inventory);
-        crumbs.push(Crumb {
-            id,
-            name: planned[depth].clone(),
-            new: id.is_none(),
-            planned: true,
-        });
-    }
     crumbs
 }
 
@@ -792,9 +792,6 @@ fn folder_bar(
     busy: bool,
 ) {
     let inventory = &world.inventory;
-    let mut chosen: Option<Uuid> = None;
-    let mut make_in: Option<Uuid> = None;
-    let mut planned_name: Option<Option<String>> = None;
     ui.horizontal(|ui| {
         ui.label(RichText::new(aurora_i18n::tr!("import-dest-folder")).size(12.0).color(p.muted));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -815,6 +812,55 @@ fn folder_bar(
             }
         });
     });
+    let pick = folder_choices(
+        ui,
+        p,
+        inventory,
+        crumbs,
+        Some((loose, imports.folders.roots.loose.as_deref())),
+        imports.demo_mode == "destination",
+        busy,
+    );
+    let FolderPick {
+        chosen,
+        make_in,
+        planned_name,
+    } = pick;
+    if let Some(folder) = chosen.or(make_in) {
+        prefs.use_default_folders = false;
+        prefs.batch_folder = folder;
+    }
+    if make_in.is_some() {
+        imports.set_loose_folder(Some(aurora_i18n::tr!("import-dest-new-folder-name")));
+    }
+    if let Some(name) = planned_name {
+        imports.set_loose_folder(name.as_deref());
+    }
+    if !prefs.use_default_folders {
+        arrangement(ui, p, imports, prefs, busy);
+    }
+    imports.sync_destinations(prefs, world, inventory_prefs);
+}
+
+struct FolderPick {
+    chosen: Option<Uuid>,
+    make_in: Option<Uuid>,
+    planned_name: Option<Option<String>>,
+}
+
+/// Scripts can select existing inventory folders independently of the asset folder plan.
+fn folder_choices(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    inventory: &crate::world::inventory::Inventory,
+    crumbs: &[Crumb],
+    plan: Option<(bool, Option<&str>)>,
+    demo: bool,
+    busy: bool,
+) -> FolderPick {
+    let mut chosen: Option<Uuid> = None;
+    let mut make_in: Option<Uuid> = None;
+    let mut planned_name: Option<Option<String>> = None;
     ui.add_space(2.0);
     let shown = crumbs.len().min(CRUMBS_SHOWN);
     let tail = &crumbs[crumbs.len() - shown..];
@@ -834,7 +880,8 @@ fn folder_bar(
             }
             let last = index + 1 == tail.len();
             ui.push_id(("crumb", index), |ui| {
-                let planned_loose = crumb.new && loose && imports.folders.roots.loose.as_deref() == Some(crumb.name.as_str());
+                let planned_loose =
+                    crumb.new && plan.is_some_and(|(loose, _)| loose) && plan.and_then(|(_, name)| name) == Some(crumb.name.as_str());
                 let response = crumb_button(
                     ui,
                     p,
@@ -854,7 +901,7 @@ fn folder_bar(
                         .map(|folder| folder.info.parent)
                         .filter(|parent| inventory.folders.contains_key(parent))
                         .unwrap_or(id);
-                    if index == 0 && imports.demo_mode == "destination" {
+                    if index == 0 && demo {
                         demo_open(ui, &response);
                     }
                     crate::ui::menu::dropdown(&response, p, egui::PopupCloseBehavior::CloseOnClick, |ui| {
@@ -876,8 +923,11 @@ fn folder_bar(
             });
         }
         if let Some(deepest) = deepest {
-            chevron(ui, p);
             let inside = child_folders(ui.ctx(), inventory, deepest);
+            if inside.is_empty() && plan.is_none() {
+                return;
+            }
+            chevron(ui, p);
             let label = if inside.is_empty() {
                 aurora_i18n::tr!("import-dest-new-folder")
             } else {
@@ -896,26 +946,19 @@ fn folder_bar(
                 }
                 // files from a folder are wrapped in their own: a new one
                 // here is for loose files
-                if loose && crate::ui::menu::item(ui, p, "folder-plus", aurora_i18n::tr!("import-dest-new-folder-here")) {
+                if plan.is_some_and(|(loose, _)| loose)
+                    && crate::ui::menu::item(ui, p, "folder-plus", aurora_i18n::tr!("import-dest-new-folder-here"))
+                {
                     make_in = Some(deepest);
                 }
             });
         }
     });
-    if let Some(folder) = chosen.or(make_in) {
-        prefs.use_default_folders = false;
-        prefs.batch_folder = folder;
+    FolderPick {
+        chosen,
+        make_in,
+        planned_name,
     }
-    if make_in.is_some() {
-        imports.set_loose_folder(Some(aurora_i18n::tr!("import-dest-new-folder-name")));
-    }
-    if let Some(name) = planned_name {
-        imports.set_loose_folder(name.as_deref());
-    }
-    if !prefs.use_default_folders {
-        arrangement(ui, p, imports, prefs, busy);
-    }
-    imports.sync_destinations(prefs, world, inventory_prefs);
 }
 
 /// The small arrow between two parts of the path bar.
@@ -1154,12 +1197,26 @@ const RIGHT_TILE: f32 = 74.0;
 /// right, the line their inventory will show (the rights letters of
 /// Aurora's inventory rows) and the same in one sentence.
 fn next_owner(ui: &mut egui::Ui, p: &Palette, prefs: &mut Preferences, kind: Kind, icon: &str, name: &str) {
-    let mut row = prefs.next_owner_for(kind);
+    let before = prefs.next_owner_for(kind);
+    let row = owner_tiles(ui, p, before, rights_note(kind), icon, name);
+    if row != before {
+        prefs.permissions_by_type.set(kind, row);
+    }
+}
+
+fn owner_tiles(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    mut row: permissions::NextOwner,
+    note: &str,
+    icon: &str,
+    name: &str,
+) -> permissions::NextOwner {
     let before = row;
     ui.horizontal(|ui| {
         ui.label(RichText::new(aurora_i18n::tr!("import-next-owner")).strong());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add(egui::Label::new(RichText::new(rights_note(kind)).size(12.0).color(p.muted_dim)).truncate());
+            ui.add(egui::Label::new(RichText::new(note).size(12.0).color(p.muted_dim)).truncate());
         });
     });
     ui.add_space(6.0);
@@ -1235,9 +1292,7 @@ fn next_owner(ui: &mut egui::Ui, p: &Palette, prefs: &mut Preferences, kind: Kin
         });
     ui.add_space(4.0);
     ui.label(RichText::new(rights_sentence(row)).size(12.0).color(p.muted));
-    if row != before {
-        prefs.permissions_by_type.set(kind, row);
-    }
+    row
 }
 
 /// The permission bits of a next owner's rights.
@@ -2494,7 +2549,12 @@ fn script_row(ui: &mut egui::Ui, p: &Palette, imports: &mut Imports, index: usiz
         egui::Rect::from_center_size(thumb.center(), Vec2::splat(17.)),
         p.violet_light,
     );
-    let (detail, color) = draft.status(p);
+    let (status, color) = draft.status(p);
+    let detail = if draft.can_select() && color == p.teal {
+        aurora_i18n::tr!("lsl-import-row", lines = draft.lines)
+    } else {
+        status.to_owned()
+    };
     if let Some(mark) = row_mark(ui, p, id, &response, thumb, rail, busy, actions) {
         let icon = if !draft.selected {
             "circle-dashed"
@@ -2512,11 +2572,15 @@ fn script_row(ui: &mut egui::Ui, p: &Palette, imports: &mut Imports, index: usiz
         rect,
         thumb,
         &draft.name,
-        detail,
+        &detail,
         aurora_i18n::tr!("import-free").to_owned(),
         rail,
     );
-    let response = response.on_hover_text(format!("{}\n{}", draft.file, detail));
+    let response = response.on_hover_text(format!(
+        "{}\n{}\n{status}",
+        draft.file,
+        aurora_i18n::tr!("lsl-import-lines", lines = draft.lines, bytes = draft.source.len())
+    ));
     if response.clicked() {
         imports.scripts.active = index;
         imports.scripts.focused = true;
