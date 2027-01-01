@@ -20,8 +20,11 @@ mod recovery;
 mod replace;
 mod reports;
 mod scripts;
+mod shape;
 mod uploads;
+mod wardrobe;
 mod wire;
+mod worn;
 
 use super::{App, Screen};
 use crate::imports::mcp::Spec;
@@ -211,6 +214,41 @@ enum Action {
         radius: Option<f32>,
         offset: Option<usize>,
     },
+    Worn {
+        offset: Option<usize>,
+    },
+    AttachmentPoints,
+    Wear {
+        item: Uuid,
+        point: Option<u8>,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    Unwear {
+        item: Uuid,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    MoveLayer {
+        item: Uuid,
+        index: usize,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    Shape,
+    AdjustShape {
+        item: Uuid,
+        changes: Vec<shape::Slider>,
+        name: String,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    RestoreShape {
+        item: Uuid,
+        backup_item: Uuid,
+        #[serde(default)]
+        dry_run: bool,
+    },
     Inventory {
         query: Option<String>,
         kind: Option<String>,
@@ -331,6 +369,14 @@ impl Action {
             Self::Dialogs { .. } => "dialogs",
             Self::DialogReply { .. } => "dialog_reply",
             Self::Nearby { .. } => "nearby",
+            Self::Worn { .. } => "worn",
+            Self::AttachmentPoints => "attachment_points",
+            Self::Wear { .. } => "wear",
+            Self::Unwear { .. } => "unwear",
+            Self::MoveLayer { .. } => "move_layer",
+            Self::Shape => "shape",
+            Self::AdjustShape { .. } => "adjust_shape",
+            Self::RestoreShape { .. } => "restore_shape",
             Self::Inventory { .. } => "inventory",
             Self::Upload { max_cost: None, .. } => "quote",
             Self::Upload { .. } => "upload",
@@ -365,6 +411,8 @@ pub(super) struct Panel {
     drive: Option<controls::Drive>,
     control_access: bool,
     hud_access: bool,
+    outfit_access: bool,
+    shape_access: bool,
     pairing: Option<(Uuid, Instant)>,
     job: Option<Box<Job>>,
     queries: Vec<NetCommand>,
@@ -399,6 +447,8 @@ impl Default for Panel {
             drive: None,
             control_access: false,
             hud_access: false,
+            outfit_access: false,
+            shape_access: false,
             pairing: None,
             job: None,
             queries: Vec::new(),
@@ -428,6 +478,10 @@ struct Job {
 }
 
 enum Work {
+    Worn(usize),
+    AttachmentPoints,
+    Wardrobe(Box<wardrobe::Change>),
+    Shape(Box<shape::Change>),
     Creator(Box<creator::Change>),
     Sort(Box<operations::Sort>),
     ContentsChange(operations::ContentsChange),
@@ -471,6 +525,8 @@ impl Panel {
         self.drive = None;
         self.control_access = false;
         self.hud_access = false;
+        self.outfit_access = false;
+        self.shape_access = false;
         self.server = None;
         self.clients.clear();
         self.pairing = None;
@@ -542,6 +598,12 @@ impl App {
         self.mcp.stop();
     }
 
+    pub(super) fn mcp_outfit_answered(&mut self, request: Uuid, ok: bool) {
+        if let Some(Work::Wardrobe(change)) = self.mcp.job.as_mut().map(|j| &mut j.work) {
+            change.answered(request, ok);
+        }
+    }
+
     pub(super) fn mcp_tick(&mut self) {
         if self.demo && !self.mcp.demo_opened && self.frame_count >= 350 && self.mcp_ready() {
             self.mcp.demo_opened = true;
@@ -604,8 +666,13 @@ impl App {
             Step::Finish(error("timed_out_check_inventory_and_world"))
         } else {
             // Only wait before dispatch. A partially sent change is never replayed.
-            job.wait_free = None;
+            let free = job.wait_free.take();
+            let outfit = matches!(job.work, Work::Wardrobe(_) | Work::Shape(_));
             match &mut job.work {
+                Work::Worn(offset) => worn::list(self, *offset),
+                Work::AttachmentPoints => worn::points(self),
+                Work::Wardrobe(change) => change.poll(self),
+                Work::Shape(change) => change.poll(self),
                 Work::Verify(v) => v.poll(self),
                 Work::Confirm(v) => v.poll(self),
                 Work::ContentsChange(v) => v.poll(self),
@@ -622,7 +689,14 @@ impl App {
                 Work::Recovery(query, id) => query.poll(self, *id),
                 Work::Burst(burst) => burst.poll(self),
             }
-            .unwrap_or_else(|reason| Step::Finish(error(&reason)))
+            .unwrap_or_else(|reason| {
+                if outfit && reason == "user_editing" && free.is_some_and(|limit| job.began.elapsed() < limit) {
+                    job.wait_free = free;
+                    Step::Wait
+                } else {
+                    Step::Finish(error(&reason))
+                }
+            })
         };
         self.mcp.remaining = remaining;
         match step {
@@ -722,7 +796,7 @@ impl App {
                     "active_build":self.mcp.live.get(&session).filter(|_|ready && !self.world.rlva.has("showinv")).map(reports::Report::brief),
                     "limit":self.mcp.limit, "remaining":self.mcp.remaining, "uploads":!folder.is_empty(),
                     "remembered":self.mcp.journal.trusted(session),"background_fps_target":self.mcp.fps_target,"hud_access":self.mcp.hud_access,
-                "control_access": self.mcp.control_access,
+                "control_access": self.mcp.control_access, "outfit_access":self.mcp.outfit_access, "shape_access":self.mcp.shape_access,
                     "import_folder":(!folder.is_empty()).then_some(folder),
                     "position":ready.then(|| self.world.agent.position.to_array())
                 }),
@@ -812,6 +886,11 @@ impl App {
             | Action::WriteNotecard { .. }
             | Action::SetNextOwner { .. }
             | Action::RenameObject { .. }
+            | Action::Wear { .. }
+            | Action::Unwear { .. }
+            | Action::MoveLayer { .. }
+            | Action::AdjustShape { .. }
+            | Action::RestoreShape { .. }
             | Action::TakeCopy { .. } => wait_until_free_ms,
             _ => None,
         };
@@ -844,6 +923,12 @@ impl App {
         let method = action.label();
         let activity = activity::Entry::begin(self, &action, session);
         let work = match action {
+            Action::Worn { offset } => Work::Worn(offset.unwrap_or(0)),
+            Action::AttachmentPoints => Work::AttachmentPoints,
+            Action::Wear { .. } | Action::Unwear { .. } | Action::MoveLayer { .. } => {
+                Work::Wardrobe(Box::new(wardrobe::Change::new(action)))
+            }
+            Action::Shape | Action::AdjustShape { .. } | Action::RestoreShape { .. } => Work::Shape(Box::new(shape::Change::new(action))),
             Action::SaveManifest { plan } => Work::Manifest(Box::new(manifest::Request::save(plan))),
             Action::Manifests { id } => Work::Manifest(Box::new(manifest::Request::read(id))),
             Action::ImportScript { path, name, watch } => {
@@ -946,7 +1031,11 @@ mod tests {
         panel.clients.push(a);
         assert!(panel.authorize(a, false).is_none());
         assert!(panel.authorize(b, false).is_some());
+        assert!(!panel.outfit_access && !panel.shape_access);
+        panel.outfit_access = true;
+        panel.shape_access = true;
         panel.stop();
+        assert!(!panel.outfit_access && !panel.shape_access);
         assert!(panel.authorize(a, false).is_some());
     }
 

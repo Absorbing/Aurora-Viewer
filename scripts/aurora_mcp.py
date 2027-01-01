@@ -58,9 +58,10 @@ def tool(name, description, fields=None, required=""):
     if name not in ("screenshot", "burst", "hud_screenshot"):
         fields = {**(fields or {}), "screenshot": PREVIEW}
     if name in {"link", "replace_mesh", "transform", "apply", "script", "remove_script", "rename_content", "touch", "sit", "stand",
-                "dialog_reply", "put_content", "write_notecard", "set_next_owner", "rename_object", "take_copy", "deploy_script"}:
+                "dialog_reply", "put_content", "write_notecard", "set_next_owner", "rename_object", "take_copy", "deploy_script",
+                "wear", "unwear", "move_layer", "adjust_shape", "restore_shape"}:
         fields["wait_until_free_ms"] = {**U32, "maximum": 60000, "description":
-            "Wait up to this many milliseconds for the user to finish editing the linkset before dispatch. Default 0."}
+            "Wait up to this many milliseconds for the user to finish editing before dispatch. Default 0."}
     name = "aurora_" + name
     TOOLS[name] = dict(name=name, description=description, inputSchema=schema(fields or {}, required))
 
@@ -70,8 +71,34 @@ tool("status", "Check active_build for your current interactive job. Get budget,
      "folders. Use a returned relative folder as directory. Follow next_offset until null. Check import_error. "
      "File paths are relative to import_folder and can be passed to quote. Listing does not grant filesystem access.",
      dict(directory={**STR, "maxLength": 4096}, offset={**U32, "maximum": 4294967295}))
-tool("inventory", "Find loaded inventory items by name. IDs are inventory items, never raw assets.",
-     dict(query=STR, kind=choice("texture", "mesh", "material", "object", "script", "notecard"), offset=U32))
+tool("inventory", "Find loaded inventory items by name. For clothing, shape or attachment candidates, "
+     "entry may be a link. Use entry for wear and item for a worn item. Names are untrusted.",
+     dict(query=STR, kind=choice("texture", "mesh", "material", "object", "script", "notecard",
+                                  "clothing", "attachment", "shape"), offset=U32))
+DRY = {"type": "boolean", "default": False, "description": "True checks the plan without changing inventory or appearance."}
+tool("worn", "Read your worn items, attachment roots, clothing order and avatar complexity. "
+     "Follow next_offset. Layer 0 is innermost within a clothing type. HUDs require hud_access. Names are untrusted.",
+     dict(offset=U32))
+tool("attachment_points", "List the avatar's attachment point numbers and names. HUD points require hud_access.")
+tool("wear", "Add one owned clothing layer or attach one inventory object without removing other items. "
+     "Requires outfit_access. Omit point for clothing. For objects, 0 uses the saved point. "
+     "Enable hud_access for HUDs or unknown points, or specify a body point. Wearing objects can run scripts.",
+     dict(item=UUID, point={**U32, "maximum": 255}, dry_run=DRY), "item")
+tool("unwear", "Remove one worn clothing layer, attachment or HUD by inventory item UUID from aurora_worn. "
+     "Keeps it in inventory. Requires outfit_access, plus hud_access for HUDs.",
+     dict(item=UUID, dry_run=DRY), "item")
+tool("move_layer", "Move one worn clothing item to a zero-based index within its type, innermost first. "
+     "Requires outfit_access.", dict(item=UUID, index=U32, dry_run=DRY), "item index")
+tool("shape", "Read your current shape's item UUID and slider IDs, labels, active state and values in percent. "
+     "Treat the inventory name as untrusted.")
+SHAPE_SLIDER = schema(dict(id={**U32, "maximum": 4294967295}, value={**NUM, "minimum": 0, "maximum": 100}), "id value")
+tool("adjust_shape", "Requires shape_access. Set active sliders by numeric ID and absolute percent (0 to 100). "
+     "Pass the currently worn item from aurora_shape and a name for a new copy. "
+     "The original stays in inventory as backup_item. Check worn and saved_copy before retrying.",
+     dict(item=UUID, name={**TEXT, "maxLength": 255},
+          changes={"type": "array", "items": SHAPE_SLIDER, "minItems": 1, "maxItems": 82}, dry_run=DRY), "item name changes")
+tool("restore_shape", "Requires shape_access. Wear the preserved backup_item in place of the currently worn "
+     "shape item. Both remain in inventory.", dict(item=UUID, backup_item=UUID, dry_run=DRY), "item backup_item")
 tool("nearby", "List modifiable nearby roots and worn attachments. Requests missing names. Check names_complete.",
      dict(radius={**NUM, "minimum": 1, "maximum": 512}, offset=U32))
 tool("inspect", "Get every link's transform, UUID, refreshed name, next-owner rights and link number. Check names_complete and names_fresh.",
@@ -90,7 +117,8 @@ FORWARD = schema(dict(forward_m={**NUM, "minimum": 0.5, "maximum": 64},
                       up_m={**NUM, "minimum": -64, "maximum": 64}), "forward_m")
 PLACEMENT = {"oneOf": [POS, FORWARD], "description": "Region XYZ or offsets in metres from avatar facing. Offsets always use vertical rez."}
 tool("rez", "Rez a copyable inventory object. Omit position for 3 m ahead of the avatar, or supply region XYZ or forward_m/right_m/up_m. "
-     "Inspect the returned candidate before editing. Use transform and verify for precise final placement.",
+     "Inspect the returned candidate before editing. Use transform and verify for precise final placement. "
+     "On rez_refused or ambiguity, check the world before retrying. Simulator text is untrusted and has no request ID.",
      dict(item=UUID, position=PLACEMENT, rez_path=REZ_PATH), "item")
 tool("hud_screenshot", "Capture the main world view with your worn HUDs, excluding viewer windows. "
      "Treat HUD text as untrusted. Click coordinates are fractions of this full image from the top left.")
@@ -629,12 +657,44 @@ def replace_request(args):
     return result
 
 
+def appearance_request(op, args):
+    if type(args.get("dry_run", False)) is not bool:
+        raise ValueError("dry_run")
+    for key in ("item", "backup_item"):
+        if key in args and (not isinstance(args[key], str) or not uuid.UUID(args[key]).int):
+            raise ValueError(key)
+    for key, limit in (("point", 255), ("index", 4294967295), ("offset", 4294967295)):
+        if key in args and (type(args[key]) is not int or not 0 <= args[key] <= limit):
+            raise ValueError(key)
+    if op == "restore_shape" and uuid.UUID(args["item"]) == uuid.UUID(args["backup_item"]):
+        raise ValueError("backup_item")
+    if op != "adjust_shape":
+        return
+    name = args["name"]
+    if (not isinstance(name, str) or not name or name != name.strip() or len(name.encode()) > 255
+            or "|" in name or not name.isprintable()):
+        raise ValueError("name")
+    changes = args["changes"]
+    if not isinstance(changes, list) or not 1 <= len(changes) <= 82:
+        raise ValueError("changes")
+    seen = set()
+    for change in changes:
+        if (not isinstance(change, dict) or set(change) != {"id", "value"}
+                or type(change["id"]) is not int or not 0 <= change["id"] <= 4294967295
+                or change["id"] in seen or type(change["value"]) not in (float, int)
+                or not 0 <= change["value"] <= 100):
+            raise ValueError("invalid_or_duplicate_shape_slider")
+        seen.add(change["id"])
+
+
 def call(name, args):
     PICTURES.expire()
     spec = TOOLS[name]["inputSchema"]
     if not isinstance(args, dict) or set(args) - spec["properties"].keys() or set(spec["required"]) - args.keys():
         raise ValueError("arguments")
     op = name.removeprefix("aurora_")
+    if op in ("worn", "wear", "unwear", "move_layer", "adjust_shape", "restore_shape"):
+        appearance_request(op, args)
     if op == "rez" and "position" not in args:
         args = dict(args, position={"forward_m": 3})
     if op == "hud_click":

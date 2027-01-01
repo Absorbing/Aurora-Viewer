@@ -5359,6 +5359,7 @@ impl App {
             if crate::build::ui::layout_notecard_loaded(&mut self.build, &mut self.world, &mut self.settings.build, item, &result) {
                 self.settings.save();
             }
+            let mcp_shape = self.mcp_shape_loaded(item, asset, &result);
             let blender_shape = self.blender_shape_loaded(item, asset, &result);
             if self.wearable_ui.loaded(&mut self.world, item, asset, &result) {
                 return;
@@ -5369,7 +5370,7 @@ impl App {
             if self.shape_ui.loaded(&mut self.world, item, asset, &result) {
                 return;
             }
-            if blender_shape {
+            if blender_shape || mcp_shape {
                 return;
             }
             if self.ao_ui.import == Some(item) {
@@ -5384,7 +5385,7 @@ impl App {
             return;
         }
         if let NetEvent::WearableSaved { request, result } = ev {
-            if self.wearable_saved(request, &result) {
+            if self.mcp_shape_saved(request, &result) || self.wearable_saved(request, &result) {
                 return;
             }
             if self.physics_saved(request, &result) {
@@ -5476,6 +5477,7 @@ impl App {
                 // moved the Current Outfit under the outfit batch's wear (one
                 // that edits saved outfits only moves nothing)
                 if !std::mem::take(&mut self.appearance_ui.pending_keeps_worn) {
+                    self.mcp_outfit_answered(request, result.is_ok());
                     self.outfit_batch_answered(request, result.is_ok());
                     self.outfit_portrait_answered(request, result.is_ok());
                 }
@@ -9059,6 +9061,9 @@ impl App {
         let covered = matches!(self.screen, Screen::Loading { .. }) || self.tp_overlay.as_ref().is_some_and(|o| o.end.is_none());
         self.hold_picks();
         while let Ok((sent, ev)) = self.net.events.try_recv() {
+            if matches!(ev, NetEvent::Alert { .. } | NetEvent::Chat(_)) {
+                self.mcp_rez_feedback(sent, &ev);
+            }
             if let NetEvent::GltfOverrides { handle, local_id, sides } = &ev {
                 self.mcp_observe_gltf(sent, *handle, *local_id, sides);
             }

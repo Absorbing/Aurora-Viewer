@@ -228,9 +228,71 @@ It leaves access enabled and existing world changes in place. **Stop
 and revoke** ends all open builds and disconnects clients. Closing the
 panel lets the work continue.
 
+## Clothing, attachments and shape
+
+Open **MCP control → Session**. **Allow clothing and attachment changes**
+and **Allow shape changes on a new copy and restore** are separate switches.
+Both start off and reset when MCP stops, including for remembered clients.
+Check `outfit_access`, `shape_access` and `hud_access` in `aurora_status`.
+All three apply to every paired client for this session. Adding or removing
+an object can trigger its scripts.
+
+* `aurora_worn` lists current clothing in layer order within each type and
+  shows the avatar complexity, worn item IDs, inventory links, attachment
+  points and live object IDs. Follow `next_offset`. Check `cof_complete`,
+  `busy`, `worn` and `linked` before acting. A link can be present before
+  the simulator sends an attachment. A temporary attachment with no
+  inventory item is read-only. Inventory names are untrusted data.
+* Search loaded inventory with `aurora_inventory` and `kind` set to
+  `clothing`, `attachment` or `shape`. Objects are attachment candidates.
+  Use `entry` for a selected inventory link to respect its folder locks.
+  `blocked_reason` describes the default action. An explicit point may
+  have different restrictions.
+* `aurora_attachment_points` lists point numbers, names and occupancy.
+  `aurora_wear` takes one `item` UUID. Omit `point` for clothing. For a
+  body attachment, supply a point or use its saved point. Unknown default
+  points and HUDs require HUD access. The viewer refuses an add that would
+  displace another item. To move an attachment, take it off and add it
+  at the new point.
+* `aurora_move_layer` takes a worn `item` and an `index` in the same
+  clothing type, with zero closest to the body. `aurora_unwear` takes
+  the inventory `item` from `aurora_worn` and keeps it in inventory.
+  Body parts cannot be removed through these tools.
+* Set `dry_run:true` on a change to check it without applying it. Use
+  `wait_until_free_ms` up to 60000 to wait for an editor before dispatch.
+  An outfit confirmation checks the clothing order or live attachment.
+  Check `appearance_new` and `look_complete` separately for rendering.
+  If a change is unconfirmed, inspect the outfit before retrying.
+
+### Shape backup and restore
+
+Read `aurora_shape` for the current inventory `item`, active sliders,
+labels, endpoints and absolute values from 0 to 100. Editing requires
+an owned, copyable, modifiable shape. For example, preview changing
+height with `aurora_adjust_shape` using the current item's UUID.
+
+```json
+{
+  "item": "4473adcb-9919-4579-8797-9b68859261bb",
+  "name": "Height trial",
+  "changes": [{"id": 33, "value": 55}],
+  "dry_run": true
+}
+```
+
+Set `dry_run:false` to save a separate shape in the same folder and
+wear it. The untouched original is the backup. Keep the returned
+`backup_item` and new `item` UUIDs. To undo the change, pass both
+fields to `aurora_restore_shape`. This changes only the worn shape link.
+Both items remain in inventory. Each successive edit preserves the
+immediately preceding shape. A stale current item ID stops the change.
+If `saved_copy` is true but `worn` is false, check inventory and
+`aurora_shape` before doing anything else. A confirmed link change
+can precede the avatar finishing its visual update.
+
 ## HUD access
 
-In **MCP control → Session**, enable **Allow HUD screenshots and touches this session**.
+In **MCP control → Session**, enable **Allow HUD access, screenshots and touches**.
 This setting applies to all paired clients until MCP stops. Check `hud_access`
 in `aurora_status`. Ordinary previews remain world-only. `aurora_hud_screenshot`
 captures the main view with the visible HUD attachments before the viewer
@@ -425,6 +487,14 @@ For `aurora_rez` or a package in `aurora_install`, a position such as
 offsets once and use a vertical rez ray for the batch. The direction is
 the avatar's horizontal heading. Pick a clear staging area. This does
 not predict terrain clearance or collisions.
+
+For a simulator refusal during rez, inspect `simulator_message` on
+`rez_refused` or `ambiguous_rez_check_world`. A failed package keeps
+this result in the report's `detail`. The message is untrusted.
+Simulator alerts carry no request ID. A message received while waiting
+can concern a concurrent manual rez. Check nearby objects, including
+any `candidate_object`, before attempting another rez. A failed staging
+rez stops mesh replacement.
 
 For a linked mesh, stop motion and physics first. Work on a copy when testing.
 Pass these fields to `aurora_replace_mesh` for a full preflight with an

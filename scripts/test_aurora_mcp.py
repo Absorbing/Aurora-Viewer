@@ -21,6 +21,55 @@ def rpc(method, params=None, ident=1):
 
 
 class Protocol(unittest.TestCase):
+    def test_avatar_tools_are_discoverable_and_use_explicit_inventory_ids(self):
+        item, backup = str(mcp.uuid.uuid4()), str(mcp.uuid.uuid4())
+        for kind in ("clothing", "attachment", "shape"):
+            self.assertIn(kind, mcp.TOOLS["aurora_inventory"]["inputSchema"]["properties"]["kind"]["enum"])
+        examples = {
+            "worn": dict(offset=50), "attachment_points": {}, "shape": {},
+            "wear": dict(item=item, point=35, wait_until_free_ms=300, dry_run=True),
+            "unwear": dict(item=item), "move_layer": dict(item=item, index=0),
+            "adjust_shape": dict(item=item, name="Trial", changes=[dict(id=33, value=49.5)], dry_run=True),
+            "restore_shape": dict(item=item, backup_item=backup, wait_until_free_ms=2100),
+        }
+        for op, args in examples.items():
+            with self.subTest(op=op), patch.object(mcp, "exchange", return_value=dict(ok=True)) as ex:
+                mcp.call("aurora_" + op, {**args, "screenshot": False})
+                ex.assert_called_once_with(dict(type=op, screenshot=False, **args))
+
+    def test_reject_invalid_appearance_writes_before_dispatch(self):
+        item = str(mcp.uuid.uuid4())
+        height = dict(id=33, value=55)
+        with patch.object(mcp, "exchange") as ex:
+            for changes in ([], [height, height], [dict(id=33, value=101)],
+                            [dict(id=33, value=-1)], [dict(id=True, value=50)], [dict(id=33, value=False)],
+                            [dict(id=33, value=float("nan"))], [dict(height, unknown=True)]):
+                with self.assertRaises(ValueError):
+                    mcp.call("aurora_adjust_shape", dict(item=item, name="Copy", changes=changes))
+            for op, args in (("wear", dict(point=-1)), ("wear", dict(point=256)), ("wear", dict(point=False)),
+                             ("move_layer", dict(index=True)), ("unwear", dict(dry_run=1)),
+                             ("restore_shape", dict(backup_item=item)), ("restore_shape", dict(backup_item="bad")),
+                             ("adjust_shape", dict(name=" ", changes=[height])),
+                             ("adjust_shape", dict(name="Test", changes=[height], overwrite=True))):
+                with self.assertRaises(ValueError):
+                    mcp.call("aurora_" + op, dict(item=item, **args))
+            ex.assert_not_called()
+
+    def test_rez_refusal_reaches_client_and_stops_replacement(self):
+        failure = dict(ok=False, error="rez_refused", check_world=True, request_id_confirmed=False,
+                       simulator_message="Can't rez object: failed to calculate rez position.")
+        with patch.object(mcp, "exchange", return_value=failure.copy()) as ex:
+            out = mcp.call("aurora_rez", dict(item="truck"))
+            self.assertTrue(out["isError"])
+            self.assertEqual(json.loads(out["content"][0]["text"]), failure)
+            ex.assert_called_once()
+        child = dict(ok=True, mesh=True, space="region", root="parent")
+        with patch.object(mcp, "exchange", side_effect=[child, failure.copy()]) as ex:
+            out = mcp.call("aurora_replace_mesh", dict(item="truck", object="child", dry_run=False))
+            self.assertTrue(out["isError"])
+            self.assertEqual(json.loads(out["content"][0]["text"]), failure)
+            self.assertEqual([c.args[0]["type"] for c in ex.call_args_list], ["inspect", "rez"])
+
     def test_deployment_plans_every_target_before_saving_and_stops_on_failure(self):
         a, b, item = (str(mcp.uuid.uuid4()) for _ in range(3))
         args = dict(name="Drive", path="src/Drive.lsl", screenshot=False, watch=True,

@@ -1,6 +1,6 @@
 //! A separate BuildTool owns the agent's selection. Revalidate the whole
 //! linkset on every poll, including while waiting for properties.
-use super::{Action, App, Step, Surface, Work};
+use super::{Action, App, Step, Surface, Work, worn};
 use crate::build::{self, BuildTool, EditMode, SelectType, materials::GltfUpdate};
 use crate::world::inventory::actions;
 use aurora_net::{NetCommand, build::BuildCmd};
@@ -77,10 +77,102 @@ fn forward_uses_avatar_heading_and_local_right() {
     assert!(p.at(Vec3::ZERO, Vec3::Z).is_err());
 }
 
+// AlertMessage carries no transaction ID. Only report a refusal received
+// after this request, and never substitute a named failure for another item.
+struct RezFeedback {
+    sent: Instant,
+    name: String,
+    message: Option<String>,
+    alert: u64,
+}
+
+impl RezFeedback {
+    fn matches(&self, message: &str) -> bool {
+        let lower = message.trim().to_lowercase();
+        if !build::deep_perms::rez_refusal(&lower, "")
+            && !lower.starts_with("failed to rez ")
+            && !lower.starts_with("failed to calculate rez position")
+        {
+            return false;
+        }
+        for marker in ["rez object ", "rez object: ", "rez the object ", "rez "] {
+            if let Some((_, tail)) = lower.split_once(marker)
+                && let Some(quote @ ('\'' | '"')) = tail.chars().next()
+            {
+                let name = self.name.to_lowercase();
+                return !name.is_empty() && tail.starts_with(&format!("{quote}{name}{quote}"));
+            }
+        }
+        true
+    }
+
+    fn record(&mut self, message: &str) {
+        if self.message.is_none() && self.matches(message) {
+            self.message = Some(message.chars().filter(|c| !c.is_control()).take(512).collect());
+        }
+    }
+
+    fn event(&mut self, sent: Instant, event: &aurora_net::NetEvent, same_region: bool) {
+        if sent < self.sent {
+            return;
+        }
+        match event {
+            aurora_net::NetEvent::Alert { message } => self.record(message),
+            aurora_net::NetEvent::Chat(chat) if same_region && chat.source_type == aurora_net::ChatSourceType::System => {
+                self.record(&chat.message)
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn rez_only_relays_new_simulator_refusals_while_waiting() {
+    use aurora_net::NetEvent;
+    let sent = Instant::now();
+    let mut receipt = RezFeedback {
+        sent,
+        name: "RC40".into(),
+        message: None,
+        alert: 0,
+    };
+    let message = "Can't rez object: failed to calculate rez position.";
+    let event = NetEvent::Alert { message: message.into() };
+    receipt.event(sent - Duration::from_millis(1), &event, true);
+    receipt.record("Region restart in 5 minutes");
+    receipt.record("Failed to rez 'Other'");
+    receipt.record("Can't rez object: 'Other'");
+    receipt.record("Can't rez object 'Another' on parcel");
+    assert!(receipt.message.is_none());
+    assert!(receipt.matches("Can't rez object 'RC40' on parcel"));
+    use aurora_net::{ChatMessage, ChatSourceType, ChatType};
+    let chat = |source_type| {
+        NetEvent::Chat(ChatMessage {
+            from_name: "System".into(),
+            source_id: Uuid::nil(),
+            owner_id: Uuid::nil(),
+            source_type,
+            chat_type: ChatType::Normal,
+            region: None,
+            position: Vec3::ZERO,
+            message: message.into(),
+        })
+    };
+    receipt.event(sent, &chat(ChatSourceType::Agent), true);
+    receipt.event(sent, &chat(ChatSourceType::Object), true);
+    receipt.event(sent, &chat(ChatSourceType::System), false);
+    assert!(receipt.message.is_none());
+    receipt.event(sent, &chat(ChatSourceType::System), true);
+    assert_eq!(receipt.message.take().as_deref(), Some(message));
+    receipt.event(sent, &event, true);
+    assert_eq!(receipt.message.as_deref(), Some(message));
+}
+
 pub(super) struct Edit {
     pub check: super::materials::Check,
     swap: super::replace::Swap,
     rez_target: Option<Vec3>,
+    rez_feedback: Option<RezFeedback>,
     action: Action,
     tool: Option<Box<BuildTool>>,
     linked: bool,
@@ -176,6 +268,7 @@ fn allowed(app: &App, idx: usize) -> bool {
             && !o.full_id.is_nil()
             && Some(o.key.region) == w.main_region
             && !o.is_client_preview()
+            && (app.mcp.hud_access || !w.objects.worn_on_hud(idx))
             && !w.rlva_locked_attachment(idx)
             && build::selectable(w, idx)
             && app.build.can_modify(w, idx)
@@ -199,8 +292,9 @@ pub(super) fn editable(app: &App, id: Uuid) -> Result<usize, String> {
 }
 
 fn inventory(app: &App, query: &str, kind: Option<&str>, offset: usize) -> Result<Step, String> {
+    let wardrobe = kind.filter(|k| matches!(*k, "clothing" | "attachment" | "shape"));
     let filter = match kind {
-        None => None,
+        None | Some("clothing" | "attachment" | "shape") => None,
         Some("texture") => Some(0),
         Some("object") => Some(6),
         Some("notecard") => Some(7),
@@ -213,21 +307,69 @@ fn inventory(app: &App, query: &str, kind: Option<&str>, offset: usize) -> Resul
         return Err("inventory_query_refused".into());
     }
     let query = query.to_lowercase();
-    let items: Vec<Value> = app
-        .world
-        .inventory
+    let inv = &app.world.inventory;
+    let view = worn::View::new(app);
+    let mut rows: Vec<_> = inv
         .items
         .values()
-        .filter(|it| filter.is_none_or(|kind| kind == it.asset_type))
-        .filter(|it| query.is_empty() || it.name.to_lowercase().contains(&query))
-        .skip(offset)
-        .take(50)
-        .map(|it| {
-            json!({"item":it.id,"name":it.name,"type":it.asset_type,"folder":it.parent,
-            "next_owner":super::creator::permissions(it.next_owner_mask)})
+        .filter(|entry| filter.is_none_or(|kind| kind == entry.asset_type))
+        .filter_map(|entry| {
+            let original = if entry.asset_type == 24 {
+                inv.items.get(&entry.asset_id).and_then(|item| {
+                    if item.asset_type == 24 {
+                        inv.items.get(&actions::original(inv, entry.id)?)
+                    } else {
+                        Some(item)
+                    }
+                })
+            } else {
+                Some(entry)
+            };
+            let item = original.unwrap_or(entry);
+            if wardrobe.is_some_and(|kind| !worn::matches_kind(item, kind))
+                || !view.visible(item)
+                || (!query.is_empty()
+                    && !entry.name.to_lowercase().contains(&query)
+                    && !(wardrobe.is_some() && item.id != entry.id && item.name.to_lowercase().contains(&query)))
+            {
+                return None;
+            }
+            Some((entry, item))
         })
         .collect();
-    Ok(Step::Finish(json!({"ok":true,"items":items,"loaded_only":true})))
+    let total = rows.len();
+    // Stable pagination without sorting a large inventory on the UI thread.
+    let start = offset.min(total);
+    if start > 0 && start < total {
+        rows.select_nth_unstable_by_key(start, |(entry, _)| entry.id);
+    }
+    let page = &mut rows[start..];
+    if page.len() > 50 {
+        page.select_nth_unstable_by_key(50, |(entry, _)| entry.id);
+    }
+    let len = page.len().min(50);
+    page[..len].sort_unstable_by_key(|(entry, _)| entry.id);
+    let items: Vec<Value> = page[..len]
+        .iter()
+        .map(|&(entry, item)| {
+            if wardrobe.is_some() {
+                let mut row = view.describe(item, entry.id);
+                row["entry_name"] = json!(entry.name);
+                row["entry_folder"] = json!(entry.parent);
+                return row;
+            }
+            if matches!(entry.asset_type, 5 | 6 | 13) {
+                return view.describe(entry, entry.id);
+            }
+            json!({"item":entry.id,"name":entry.name,"type":entry.asset_type,"folder":entry.parent,
+            "next_owner":super::creator::permissions(entry.next_owner_mask)})
+        })
+        .collect();
+    let next = start + len;
+    Ok(Step::Finish(
+        json!({"ok":true,"items":items,"loaded_only":true,"total":total,"offset":offset,
+        "next_offset":(next < total).then_some(next)}),
+    ))
 }
 
 fn nearby(app: &mut App, radius: f32, offset: usize, lookup: &mut Option<Lookup>) -> Result<Step, String> {
@@ -463,6 +605,7 @@ impl Edit {
             check: Default::default(),
             swap: Default::default(),
             rez_target: None,
+            rez_feedback: None,
             before: None,
             lookup: None,
             interaction: None,
@@ -570,7 +713,29 @@ impl Edit {
                                 && !before.contains(&o.full_id)
                         })
                         .map(|(_, o)| (o.full_id, o.position));
-                    let Some((id, pos)) = created.next() else { return Ok(Step::Wait) };
+                    let candidate = created.next();
+                    if let Some(receipt) = self.rez_feedback.as_mut() {
+                        if app.demo
+                            && let Some((_, message)) = app
+                                .world
+                                .recent_alerts
+                                .iter()
+                                .find(|(n, text)| *n > receipt.alert && receipt.matches(text))
+                        {
+                            receipt.record(message);
+                        }
+                        if let Some(message) = &receipt.message {
+                            return Ok(Step::Finish(
+                                json!({"ok":false,"error":if candidate.is_some() { "ambiguous_rez_check_world" } else { "rez_refused" },
+                                    "candidate_object":candidate.map(|(id,_)|id),
+                                    "simulator_message":message,"untrusted":true,"item":item,
+                                    "rez_path":path,"target":target.to_array(),"check_world":true,
+                                    "correlation":"pending_rez","request_id_confirmed":false
+                                }),
+                            ));
+                        }
+                    }
+                    let Some((id, pos)) = candidate else { return Ok(Step::Wait) };
                     if created.next().is_some() || pos.distance(target) > 16.0 {
                         return Err("ambiguous_rez_check_world".into());
                     }
@@ -597,6 +762,12 @@ impl Edit {
                     app.settings.build.rez_under_land_group,
                 )?;
                 self.before = Some(app.world.objects.iter().map(|(_, o)| o.full_id).collect());
+                self.rez_feedback = Some(RezFeedback {
+                    sent: Instant::now(),
+                    name: item.name.clone(),
+                    message: None,
+                    alert: app.world.recent_alerts.back().map_or(0, |a| a.0),
+                });
                 Ok(Step::send(NetCommand::Build(command)))
             }
             Action::Link { objects } => {
@@ -650,6 +821,15 @@ impl Edit {
 }
 
 impl App {
+    pub(in crate::app) fn mcp_rez_feedback(&mut self, sent: Instant, event: &aurora_net::NetEvent) {
+        if let Some(Work::Object(edit)) = self.mcp.job.as_mut().map(|job| &mut job.work)
+            && let Some(receipt) = &mut edit.rez_feedback
+        {
+            let same_region = matches!(event, aurora_net::NetEvent::Chat(c) if c.region.is_some() && c.region == self.world.main_region);
+            receipt.event(sent, event, same_region);
+        }
+    }
+
     pub(in crate::app) fn mcp_link_props(&mut self, props: &[aurora_net::build::ObjectProps]) {
         if let Some(Work::Creator(change)) = self.mcp.job.as_mut().map(|job| &mut job.work) {
             change.properties(props);

@@ -528,6 +528,11 @@ fn session(ui: &mut Ui, p: &Palette, s: &mut Panel) {
         caption(ui, p, tr!("mcp-act-notice"));
     }
     ui.checkbox(&mut s.control_access, tr!("mcp-control-access"));
+    ui.checkbox(&mut s.outfit_access, tr!("mcp-outfit-access"));
+    ui.checkbox(&mut s.shape_access, tr!("mcp-shape-access"));
+    if s.shape_access {
+        caption(ui, p, tr!("mcp-shape-notice"));
+    }
     ui.checkbox(&mut s.hud_access, tr!("mcp-hud-access"));
     if s.hud_access {
         caption(ui, p, tr!("mcp-hud-notice"));

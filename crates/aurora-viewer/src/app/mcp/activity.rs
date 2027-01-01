@@ -39,6 +39,14 @@ pub(super) fn title(method: &str) -> String {
         "rename_content" => tr!("mcp-act-rename-content").to_string(),
         "remove_script" => tr!("mcp-act-remove-script").to_string(),
         "screenshot" => tr!("mcp-act-screenshot").to_string(),
+        "worn" => tr!("mcp-act-worn").to_string(),
+        "attachment_points" => tr!("mcp-act-attachment-points").to_string(),
+        "wear" => tr!("mcp-act-wear").to_string(),
+        "unwear" => tr!("mcp-act-unwear").to_string(),
+        "move_layer" => tr!("mcp-act-move-layer").to_string(),
+        "shape" => tr!("mcp-act-shape").to_string(),
+        "adjust_shape" => tr!("mcp-act-adjust-shape").to_string(),
+        "restore_shape" => tr!("mcp-act-restore-shape").to_string(),
         "inventory" => tr!("mcp-act-inventory").to_string(),
         "folders" => tr!("mcp-act-folders").to_string(),
         "organize" => tr!("mcp-act-organize").to_string(),
@@ -134,6 +142,29 @@ impl Entry {
             _ => row.object.into_iter().collect(),
         };
         match action {
+            Wear { item: id, dry_run, .. }
+            | Unwear { item: id, dry_run }
+            | MoveLayer { item: id, dry_run, .. }
+            | AdjustShape { item: id, dry_run, .. }
+            | RestoreShape { item: id, dry_run, .. } => {
+                row.subject = item(app, id);
+                row.details.push(id.to_string());
+                if *dry_run {
+                    row.info.push(tr!("mcp-swap-preview").to_owned());
+                }
+                match action {
+                    Wear { point: Some(p), .. } if *p != 0 => row.info.push(number(tr!("mcp-act-point"), p)),
+                    MoveLayer { index, .. } => row.info.push(number(tr!("mcp-act-layer"), index.saturating_add(1))),
+                    AdjustShape { changes, name, .. } => {
+                        row.info.push(format!("→ {name}"));
+                        row.info.push(number(tr!("mcp-act-sliders"), changes.len()));
+                        row.details
+                            .extend(changes.iter().take(100).map(|v| format!("#{}   {:.2}%", v.id, v.value)));
+                    }
+                    RestoreShape { backup_item, .. } => row.info.push(format!("→ {}", item(app, backup_item))),
+                    _ => {}
+                }
+            }
             Script { name, .. } | RemoveScript { name, .. } => row.info.push(name.clone()),
             RenameContent { name, new_name, .. } => row.info.push(format!("{name} → {new_name}")),
             PutContent { item: id, .. } => row.info.push(item(app, id)),
@@ -223,7 +254,20 @@ impl Entry {
         {
             self.subject = subject(app, id)
         }
+        if self.method == "shape"
+            && let Some(name) = result["name"].as_str()
+        {
+            self.subject = name.to_owned();
+        }
+        if self.method == "adjust_shape"
+            && let Some(id) = result["backup_item"].as_str()
+        {
+            self.details.push(number(tr!("mcp-act-shape-backup"), id));
+        }
         if self.status == "failed" {
+            if let Some(message) = result["simulator_message"].as_str() {
+                self.details.push(message.to_owned());
+            }
             self.info.push(result["error"].as_str().unwrap_or_default().replace('_', " "));
             return;
         }
