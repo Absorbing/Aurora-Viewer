@@ -37,10 +37,12 @@ impl Import {
         prefs.use_default_folders = true;
         let mut queue = Imports::default();
         queue.load_preferences = prefs.clone();
+        let sound_limit = app.imports.sound_limit;
+        queue.sound_limit = sound_limit;
         let wake = app.egui_ctx.clone();
         let root = std::path::PathBuf::from(app.mcp.root.trim());
         app.scene.jobs.execute(move || {
-            let _ = tx.send(spec.load_in(&root, prefs));
+            let _ = tx.send(spec.load_in(&root, prefs, sound_limit));
             wake.request_repaint();
         });
         Self {

@@ -354,8 +354,8 @@ The tool returns when the hold starts. Check position afterwards.
 | `aurora_transform` | Pass `object` and any of `position`, `scale` (metres) and `rotation` (quaternion in x, y, z, w order). |
 | `aurora_link` | Pass distinct root UUIDs as `objects`. The first is the desired root. Wait for the link to be observed. |
 | `aurora_contents` | List up to 50 task inventory items for an `object`, with optional `offset`. |
-| `aurora_script` | Pass `object`, a unique `name` and either inline LSL `source` or a UTF-8 `path` relative to the selected import folder. Compiles for Mono and checks running status. Reuse the exact task `item` and name for updates. |
-| `aurora_put_content` | Copy a copyable texture, object or notecard `item` from inventory into a prim `object`. Check the returned task ID. Existing names and moves of no-copy items are refused. |
+| `aurora_script` | Pass `object`, a unique `name` and either inline LSL `source` or a UTF-8 `path` relative to the selected import folder. Defaults to Mono and running. Set `compile` to `mono`, `lsl2` or `lsl_luau` and `running` to a boolean. Reuse the exact task `item` and name for updates. |
+| `aurora_put_content` | Copy a copyable sound, animation, texture, object or notecard `item` from inventory into a prim `object`. Check the returned task ID. Existing names and moves of no-copy items are refused. |
 | `aurora_read_notecard` | Pass the prim `object` and task `item` to read the saved text. |
 | `aurora_write_notecard` | Pass `object`, `name` and `text` to create. To replace, also supply the task `item` UUID and exact name. Refuses to discard embedded inventory. |
 | `aurora_get_next_owner` | Use `object` for a prim, `item` for personal inventory, or both for a task item. |
@@ -457,7 +457,7 @@ world and inventory before retrying. Uncertain fees remain reserved.
 
 Use `aurora_import_script` with `{"path":"RC40/Drive.lsl","watch":true}`
 to create an inventory script in Scripts. Optional `name` overrides the
-filename stem. This uses the viewer's script creation permissions and Mono.
+filename stem. This uses the viewer's script creation permissions and defaults to Mono. Use `compile` to select a supported runtime.
 Inventory scripts do not run until placed in an object. The response includes
 the item UUID and compile result. Check the item before retrying a failure.
 
@@ -693,9 +693,152 @@ reports. Older files remain on disk. The offline demo uses `mcp-demo`.
 Reports may contain object names, locations, UUIDs and compiler diagnostics.
 The UI marks a report as session-only if saving failed.
 
+## MCP 0.4 workflows
+
+Use the matching viewer and companion. After a client restart, check
+`aurora_status.bridge_api` for 4. The companion negotiates a stable
+client key from the MCP client name. A paired connection is still
+required. Older clients can continue calling the individual tools.
+
+### Test a vehicle
+
+1. Inspect the vehicle, enable movement access and sit on the intended seat.
+2. Call `aurora_drive` with the following arguments. This test assumes
+   the vehicle uses the back input to brake. Adjust for the controller.
+3. Check `completed`, `stop_reason`, input frames per step, timestamps,
+   errors and the measured speeds. If a step was missed, the trial is
+   incomplete. Never retry automatically when a driver took over.
+
+```json
+{
+  "steps": [
+    {"keys": ["forward"], "duration_ms": 3000},
+    {"keys": ["forward", "left"], "duration_ms": 1000},
+    {"keys": [], "duration_ms": 500},
+    {"keys": ["back"], "duration_ms": 1500}
+  ],
+  "shots_ms": [0, 1500, 3100, 4400, 5900],
+  "brake_step": 3,
+  "view": {"width": 960, "height": 540, "midday": true}
+}
+```
+
+Use up to 32 chords, each 1 to 5000 ms, totalling at most 30 seconds.
+Up to 16 requested shots must be in time order at least 50 ms apart.
+The path estimate integrates speed samples. Displacement measures the
+distance between endpoints. Braking starts at the first sample of the
+specified zero-based step and ends at the first speed at or below 0.1 m/s.
+A coasting or reversing vehicle may never reach this threshold during the
+test. Simulator updates and the viewer frame rate limit accuracy.
+
+Use `aurora_wait` with an object UUID, `event` and `timeout_ms`
+(up to 60000). Choose `output`, `errors` or `menu` with an optional
+`after_ms` cursor and case-sensitive substring `text`. Without a cursor
+these start at the call. Use `inventory` or `object` to watch for a change
+from a fresh baseline. Check `matched`, even on successful calls.
+
+### Photograph and fit
+
+`aurora_views` frames your avatar by default. Supply a root UUID as
+`object` for a whole linkset or a child UUID for a detail shot.
+For an eight-angle contact sheet, use
+
+```json
+{
+  "angles": [0, 45, 90, 135, 180, 225, 270, 315],
+  "view": {"midday": true, "width": 960, "height": 540},
+  "wait_ready_ms": 10000,
+  "contact_sheet": true
+}
+```
+
+Angles are relative to the subject. Zero is front, 90 is left.
+Set `distance`, `elevation` and local XYZ `offset` to repeat close-ups.
+Check `ready` and `readiness` before judging missing details. A ready
+frame cannot guarantee all textures have reached their highest resolution.
+The companion uses Pillow if available for a contact sheet and otherwise
+returns the individual frames. Temporary PNGs follow the burst cleanup rules.
+
+`aurora_verify_transform` requests a new simulator update for one prim,
+including worn and child prims. Supply the expected fields in the same
+space as inspect. The positional tolerance defaults to 5 mm.
+`aurora_wearable` reads a clothing item's slots and tint where supported.
+`aurora_edit_wearable` uses an explicit new name and saves a copy.
+Check `saved_copy` and `worn` separately. Textures use inventory item IDs.
+
+Use `aurora_hud_gesture` with the exact object and face from a dry-run
+HUD click. Provide normalized `points` and `duration_ms` (100 to 5000).
+One point holds the button. A path stays on the same prim and face.
+With HUD access, owned HUD menus can also be used on no-mod attachments.
+For a current `textbox` prompt use `aurora_text_reply` with its exact
+source and dialog ID. Public or debug channels, existing user drafts,
+and replies longer than 250 UTF-8 bytes are refused.
+
+### Build and check a product
+
+- `aurora_object_details` reads a single prim, including faces, permitted
+  material identifiers, physics settings and available costs. Null values
+  are unknown. Check freshness and face completeness.
+- `aurora_edit_object` changes description, texture-entry face properties
+  and physics. Use `dry_run` first. Check `verified` and failed faces.
+  Use `aurora_apply` for asset assignment. PBR overrides are read-only.
+- `aurora_create_prim` and `aurora_duplicate` return candidates to inspect.
+  `aurora_unlink` requires a child and its expected root. `aurora_take_object`
+  removes an owned world root by taking it into inventory. The `confirm`
+  parameter must repeat its UUID. Use `aurora_take_copy` to keep it in-world.
+- `aurora_script_control` accepts the prim UUID, task item UUID and
+  `operation` of `status`, `start`, `stop` or `reset`. Reset loses runtime
+  state. The simulator can confirm running state without confirming reset.
+- `aurora_quote` and `aurora_upload` accept `sound` and `animation` specs.
+  Supply an approved import path. The viewer checks format and pricing.
+- `aurora_validate_product` checks a root linkset. Pass `required` names,
+  `development_names`, `next_owner`, `max_physics`, `max_land_impact`
+  and expected `faces` as needed. Review `passed`, `failures` and
+  `unknown`. Without a manifest an agent cannot infer intended artwork.
+  Large linksets can take time. This reads each prim and script separately.
+
+### Compare and recover
+
+`aurora_batch` runs an ordered list of allowed short tool names and
+argument objects. It stops on failure or an unmet wait. It never undoes
+earlier steps. A single optional screenshot accompanies the last step.
+Use `aurora_project` to save a named mapping from labels to object UUIDs.
+Lookups recheck them. Re-rezzed objects need a new mapping.
+
+For uploads, rez, duplication, taking, mesh replacement or an install,
+supply a new UUID as `request_id` per logical operation. Reuse it with the
+same arguments if the response was lost. A duplicate returns the previous
+result or a pending warning without dispatch. Different arguments with the
+same key fail. This covers only requests made with a key by the same local
+client and account. It cannot deduplicate actions from other clients.
+
+1. Save `aurora_snapshot` with a name and explicit `objects`. Include
+   every prim you intend to change. Use `outfit:true` to include the
+   visible outfit or `scripts:true` to include accessible task script
+   backups. Record the checkpoint ID.
+2. Immediately after editing, capture the same scope with `since` set to
+   the original ID. This returns the changed fields and the new ID.
+3. Preview `aurora_restore` with `id` and `after_id`. Inspect the plan
+   and unsupported fields. To execute the reviewed plan, repeat with
+   `dry_run:false` and the returned `token`. Any intervening conflict
+   detected at preflight prevents the write. Changes are sequential and
+   can fail part way through. Check the report and inspect the world.
+
+Checkpoints, references and request receipts are stored locally in
+`Aurora/MCP/workflows.sqlite3` under local app data, scoped by the client
+key, account and demo flag. Checkpoints and project references are also
+scoped by HUD access. Request IDs survive permission changes. They include
+names, IDs, appearance and object
+metadata. Use `aurora_checkpoints` to list recent records or read one ID.
+Script source stays only in companion memory for the newest 256 captured
+scripts. It expires on process exit. Recompilation cannot restore script
+memory. Asset changes need a matching permitted inventory item. Restoring
+an outfit may restart attachments. A checkpoint cannot refund uploads,
+reconstruct deleted contents, or undo arbitrary script effects.
+
 ## Offline checks
 
-Run `python -B scripts/test_aurora_mcp.py -v` for the companion with a
+Run `python -B -m unittest discover -s scripts -p "test_aurora_mcp*.py" -v` for the companion with a
 simulated viewer. Run `cargo test --workspace --locked mcp` for native
 checks. To exercise the viewer without a grid use a separate PowerShell
 session from the checkout root.

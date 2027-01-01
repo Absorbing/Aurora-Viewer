@@ -13,6 +13,8 @@ pub(crate) enum Asset {
     Texture,
     Material,
     Mesh,
+    Sound,
+    Animation,
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,25 +84,27 @@ impl Spec {
         self.kind == Asset::Mesh
     }
 
-    pub(crate) fn load_in(self, base: &Path, prefs: Preferences) -> Result<Entry, String> {
+    pub(crate) fn load_in(self, base: &Path, prefs: Preferences, sound_limit: u32) -> Result<Entry, String> {
         if !base.is_absolute() || !base.is_dir() {
             return Err("absolute_import_directory_required".into());
         }
         let base = base.canonicalize().map_err(|_| "missing_import_directory")?;
         let _scope = Scope(ROOT.with(|root| root.replace(Some(base.clone()))));
         let started = std::time::SystemTime::now();
-        let (result, before) = files::recording(|| self.read(&base, prefs));
+        let (result, before) = files::recording(|| self.read(&base, prefs, sound_limit));
         let mut entry = result?;
         files::stamp_read(&mut entry, &before, started);
         Ok(entry)
     }
 
-    fn read(self, base: &Path, mut prefs: Preferences) -> Result<Entry, String> {
+    fn read(self, base: &Path, mut prefs: Preferences, sound_limit: u32) -> Result<Entry, String> {
         let path = resolve(base, &self.path)?;
         let choice = match self.kind {
             Asset::Texture => Choice::Texture,
             Asset::Material => Choice::Material,
             Asset::Mesh => Choice::Mesh,
+            Asset::Sound => Choice::Sound,
+            Asset::Animation => Choice::Animation,
         };
         let files = [self.lowest, self.low, self.medium, self.physics];
         if self.kind != Asset::Mesh && (files.iter().any(Option::is_some) || self.scale.is_some() || self.textures) {
@@ -111,7 +115,7 @@ impl Spec {
         }
         // Never pick up an old neighbouring LOD or collision file by accident.
         prefs.mesh_suffixes.fill(String::new());
-        let mut entries = files::load(&path, choice, prefs.texture(), 0, &prefs, false).map_err(|e| e.to_string())?;
+        let mut entries = files::load(&path, choice, prefs.texture(), sound_limit, &prefs, false).map_err(|e| e.to_string())?;
         if entries.len() > 1 && self.material_index.is_none() {
             return Err("material_index_required".into());
         }
@@ -120,6 +124,11 @@ impl Spec {
             return Err("invalid_material_index".into());
         }
         let mut entry = entries.swap_remove(index);
+        // The interactive queue can split long sounds into multiple paid items.
+        // One MCP quote and upload must always refer to a single item.
+        if matches!(&entry.source, Some(Source::Sound(sound)) if sound.duration() > sound_limit as f32) {
+            return Err("sound_exceeds_grid_duration_limit".into());
+        }
         if let Some(name) = self.name {
             entry.name = name.trim().to_owned();
         }
@@ -175,7 +184,7 @@ mod tests {
         let load = |value| {
             serde_json::from_value::<Spec>(value)
                 .expect("spec")
-                .load_in(&root, Preferences::default())
+                .load_in(&root, Preferences::default(), 30)
         };
         let mesh = load(json!({
             "kind":"mesh","path":"mesh-demo.dae","medium":"mesh-demo.dae",
@@ -194,6 +203,18 @@ mod tests {
         assert!(matches!(mat.source, Some(Source::Material { images, .. }) if images[0].is_some()));
         assert!(load(json!({"kind":"material","path":"material-demo.gltf","material_index":1})).is_err());
         assert!(load(json!({"kind":"texture","path":"texture-demo.png"})).is_ok());
+        for (kind, path, choice) in [
+            ("animation", "animation-demo.bvh", Choice::Animation),
+            ("animation", "animation-demo.anim", Choice::Animation),
+            ("sound", "sound-demo.wav", Choice::Sound),
+        ] {
+            let entry = load(json!({"kind":kind,"path":path})).expect("viewer import");
+            assert!(Choice::of(&entry) == Some(choice));
+            assert!(load(json!({"kind":kind,"path":path,"textures":true})).is_err());
+        }
+        assert!(load(json!({"kind":"animation","path":"sound-demo.wav"})).is_err());
+        let sound = serde_json::from_value::<Spec>(json!({"kind":"sound","path":"sound-demo.wav"})).expect("sound");
+        assert!(matches!(sound.load_in(&root, Preferences::default(), 0), Err(e) if e == "sound_exceeds_grid_duration_limit"));
         assert!(load(json!({"kind":"texture","path":"../texture-demo.png"})).is_err());
         assert!(load(json!({"kind":"texture","path":"texture-demo.png","physics":"mesh-demo.dae"})).is_err());
         assert!(load(json!({"kind":"mesh","path":"mesh-demo.dae","low":"absent.dae"})).is_err());

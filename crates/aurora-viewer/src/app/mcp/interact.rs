@@ -100,12 +100,33 @@ pub(super) fn poll(app: &mut App, action: &Action, started: &mut Option<Instant>
             app.send(cmd);
             Ok(Step::Finish(json!({"ok":true,"channel":channel,"submitted":true})))
         }
-        Action::Dialogs { object, .. } | Action::DialogReply { object, .. } => {
-            let idx = if matches!(action, Action::Dialogs { .. }) {
-                objects::readable(app, *object)?
+        Action::Dialogs { object, .. } | Action::DialogReply { object, .. } | Action::TextReply { object, .. } => {
+            let idx = w.objects.index_of_uuid(object).ok_or("unknown_object")?;
+            let reading = matches!(action, Action::Dialogs { .. });
+            // A no-mod HUD can still open owner menus. Require a live HUD
+            // attached to this avatar. This never authorizes a build edit.
+            if let Some(root) = w.hud_root(idx) {
+                if !app.mcp.hud_access
+                    || !app.huds_shown()
+                    || w.rlva_locked_attachment(idx)
+                    || w.concealed(idx)
+                    || w.rlva_drops_picks()
+                    || !w
+                        .objects
+                        .index_of_uuid(&w.agent_id)
+                        .and_then(|i| w.objects.get(i))
+                        .is_some_and(|me| w.objects.children_of(&me.key).contains(&root))
+                {
+                    return Err("hud_dialog_denied".into());
+                }
+                if !reading && objects::locked(app, idx) {
+                    return Err("user_editing_linkset".into());
+                }
+            } else if reading {
+                objects::readable(app, *object)?;
             } else {
-                objects::editable(app, *object)?
-            };
+                objects::editable(app, *object)?;
+            }
             let history = matches!(action, Action::Dialogs { history: Some(true), .. });
             if w.rlva.has("shownames") || w.rlva.has("recvchat") {
                 return Err("dialog_restricted".into());
@@ -119,17 +140,43 @@ pub(super) fn poll(app: &mut App, action: &Action, started: &mut Option<Instant>
                 .rev()
                 .filter(|n| n.interactive() && n.time >= app.mcp.started)
             {
-                let Data::Dialog {
-                    object: source,
-                    buttons,
-                    channel,
-                    ..
-                } = &n.data
-                else {
-                    continue;
+                let (source, buttons, channel, textbox) = match &n.data {
+                    Data::Dialog {
+                        object, buttons, channel, ..
+                    } => (object, buttons.as_slice(), channel, false),
+                    Data::TextBox { object, channel, .. } => (object, &[][..], channel, true),
+                    _ => continue,
                 };
                 if !w.objects.index_of_uuid(source).is_some_and(|i| build::root_of(w, i) == root) {
                     continue;
+                }
+                if let Action::TextReply { dialog, text, .. } = action {
+                    if !textbox
+                        || n.id != *dialog
+                        || source != object
+                        || !n.text.is_empty()
+                        || !w.rlva.allows_channel(*channel)
+                        || !valid_command(*channel, text)
+                        || text.len() > crate::world::notifications::TEXT_BOX_MAX_BYTES
+                    {
+                        return Err("textbox_changed_draft_or_denied".into());
+                    }
+                    let entry = app
+                        .world
+                        .notifications
+                        .list
+                        .iter_mut()
+                        .find(|e| e.id == *dialog)
+                        .ok_or("textbox_closed")?;
+                    entry.text.clone_from(text);
+                    let (cmds, _) = app.world.respond_notification(*dialog, Response::SendText);
+                    if !matches!(cmds.as_slice(), [NetCommand::ScriptDialogReply { .. }]) {
+                        return Err("textbox_not_sent".into());
+                    }
+                    for cmd in cmds {
+                        app.send(cmd);
+                    }
+                    return Ok(Step::Finish(json!({"ok":true,"object":object,"dialog":dialog,"submitted":true})));
                 }
                 if let Action::DialogReply { dialog, index, label, .. } = action {
                     if n.id != *dialog {
@@ -151,12 +198,12 @@ pub(super) fn poll(app: &mut App, action: &Action, started: &mut Option<Instant>
                     }
                     return Ok(Step::Finish(json!({"ok":true,"object":object,"dialog":dialog,"submitted":true})));
                 }
-                menus.push(json!({"object":source,"dialog":n.id,"message":n.body,"buttons":buttons,"channel":channel}));
+                menus.push(json!({"object":source,"dialog":n.id,"message":n.body,"textbox":textbox,"buttons":buttons,"channel":channel}));
                 if !history || menus.len() == 15 {
                     break;
                 }
             }
-            if matches!(action, Action::DialogReply { .. }) {
+            if !reading {
                 return Err("dialog_no_longer_open".into());
             }
             Ok(Step::Finish(json!({"ok":true,"object":object,"dialogs":menus})))

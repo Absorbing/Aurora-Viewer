@@ -10,6 +10,9 @@ use serde_json::{Value, json};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+mod views;
+pub(super) use views::Views;
+
 #[derive(Default, Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct View {
@@ -197,18 +200,23 @@ impl Photo {
 // deadline and retain the order of submission, independent of encoding speed.
 pub(super) struct Burst {
     frames: Vec<(Photo, Option<Value>)>,
+    follow: bool,
 }
 
 // A new second-view size can build a full renderer and compile its shaders.
 // Do that before the event, even when the caller keeps the default LOD.
 const BURST_WARMUP_MS: i64 = 1500;
 
+fn fits(count: usize, size: [u32; 2]) -> bool {
+    (1..=16).contains(&count) && (size[0] as u64).saturating_mul(size[1] as u64).saturating_mul(count as u64) <= 8_388_608
+}
+
 fn schedule(count: u32, interval: u32, delay: i64, size: [u32; 2]) -> bool {
     (2..=16).contains(&count)
         && (50..=5000).contains(&interval)
         && (-1000..=80_000).contains(&delay)
         && delay + i64::from((count - 1) * interval) <= 85_000
-        && (size[0] as u64).saturating_mul(size[1] as u64).saturating_mul(count as u64) <= 8_388_608
+        && fits(count as usize, size)
 }
 
 impl Burst {
@@ -228,7 +236,37 @@ impl Burst {
                 frames.push((photo, None));
             }
         }
-        Self { frames }
+        Self { frames, follow: false }
+    }
+
+    /// Use the same monotonic start for the input timeline and its pictures.
+    /// Do not start driving if an explicitly requested camera is invalid.
+    pub(super) fn driving(app: &App, shots: &[u32], view: View) -> Result<(Self, Instant), String> {
+        let size = [view.width.unwrap_or(960), view.height.unwrap_or(540)];
+        if !fits(shots.len(), size) {
+            return Err("invalid_drive_capture_size".into());
+        }
+        let follow = view.eye.is_none() && view.target.is_none();
+        let start = Instant::now() + Duration::from_millis(BURST_WARMUP_MS as u64);
+        let clock = chrono::Utc::now().timestamp_millis() + BURST_WARMUP_MS;
+        let mut frames = Vec::with_capacity(shots.len());
+        for &ms in shots {
+            let mut photo = view.clone().photo(app.camera.position, app.camera.forward(), app.camera.fov_y);
+            photo.start = start + Duration::from_millis(ms.into());
+            photo.scheduled = Some(clock + i64::from(ms));
+            photo.poll(app)?;
+            frames.push((photo, None));
+        }
+        Ok((Self { frames, follow }, start))
+    }
+
+    /// Keep frames already taken. A takeover never waits for future exposures.
+    pub(super) fn interrupt(&mut self) {
+        for (photo, result) in &mut self.frames {
+            if result.is_none() && photo.pixels.is_none() && photo.encoded.is_none() {
+                *result = Some(json!({"ok":false,"error":"drive_interrupted","scheduled_ms":photo.scheduled}));
+            }
+        }
     }
 
     fn index(&self) -> Option<usize> {
@@ -268,7 +306,12 @@ impl Burst {
                 continue;
             }
             match photo.poll(app) {
-                Ok(Step::Finish(value)) => *result = Some(value),
+                Ok(Step::Finish(mut value)) => {
+                    value["eye"] = json!(photo.eye.to_array());
+                    value["target"] = json!(photo.target.to_array());
+                    value["fov_degrees"] = json!(photo.fov);
+                    *result = Some(value);
+                }
                 Err(reason) => *result = Some(json!({"ok":false,"error":reason,"scheduled_ms":photo.scheduled})),
                 _ => done = false,
             }
@@ -309,7 +352,10 @@ impl App {
         if !self.mcp_ready() {
             self.mcp_picture_error(preview, "not_ready_or_restricted");
         } else if self.mcp.preview.is_some()
-            || matches!(self.mcp.job.as_ref().map(|job| &job.work), Some(Work::Capture(_) | Work::Burst(_)))
+            || matches!(
+                self.mcp.job.as_ref().map(|job| &job.work),
+                Some(Work::Capture(_) | Work::Burst(_) | Work::Drive(_) | Work::Views(_))
+            )
         {
             self.mcp_picture_error(preview, "second_camera_busy");
         } else {
@@ -345,6 +391,8 @@ impl App {
         let photo = match self.mcp.job.as_ref().map(|job| &job.work) {
             Some(Work::Capture(photo)) => photo,
             Some(Work::Burst(b)) => b.lod_photo()?,
+            Some(Work::Drive(trial)) => trial.burst.as_ref()?.lod_photo()?,
+            Some(Work::Views(views)) => views.burst.as_ref()?.lod_photo()?,
             _ => &self.mcp.preview.as_ref()?.photo,
         };
         photo.lod.filter(|_| photo.valid() && photo.encoded.is_none() && self.mcp_ready())
@@ -358,6 +406,17 @@ impl App {
         let photo = match self.mcp.job.as_mut().map(|job| &mut job.work) {
             Some(Work::Capture(photo)) => photo,
             Some(Work::Burst(b)) => b.next_mut()?,
+            Some(Work::Drive(trial)) => {
+                let burst = trial.burst.as_mut()?;
+                let follow = burst.follow;
+                let photo = burst.next_mut()?;
+                if follow {
+                    photo.eye = self.camera.position;
+                    photo.target = photo.eye + self.camera.forward();
+                }
+                photo
+            }
+            Some(Work::Views(views)) => views.burst.as_mut()?.next_mut()?,
             _ => &mut self.mcp.preview.as_mut()?.photo,
         };
         if photo.pixels.is_some() || photo.encoded.is_some() || !photo.valid() || (photo.midday && self.world.rlva.has("setenv")) {

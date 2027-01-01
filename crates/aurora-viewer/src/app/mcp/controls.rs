@@ -1,11 +1,14 @@
 //! Short movement holds enter the ordinary avatar input path for a single
 //! frame at a time. Never post key events or change the user's held keys.
-use super::{App, Step};
+use super::{App, Step, Work, capture};
 use crate::agent::MoveInput;
 use crate::app::MouseMode;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+mod trial;
+pub(super) use trial::{Segment, Trial};
 
 const MAX_HOLD_MS: u32 = 5_000;
 
@@ -118,6 +121,14 @@ fn check_owner(app: &App, session: Uuid, now: Instant) -> Result<(), String> {
 /// Release is also accepted while a different tool is waiting for a reply.
 pub(super) fn release(app: &mut App, session: Uuid) -> Result<Value, String> {
     check_owner(app, session, Instant::now())?;
+    if let Some(job) = &mut app.mcp.job
+        && let Work::Drive(trial) = &mut job.work
+    {
+        if session != job.session {
+            return Err("controls_held_by_another_client".into());
+        }
+        trial.interrupt("released");
+    }
     app.mcp.drive = None;
     Ok(json!({"ok":true, "released":true}))
 }
@@ -148,6 +159,17 @@ impl App {
     /// Called after physical input and autopilot have been sampled. A manual
     /// takeover cancels the hold permanently, even if the key is released.
     pub(in crate::app) fn mcp_drive_frame(&mut self) {
+        // The job owns the sequence. Dropping the job on stop or a region
+        // change also releases all its keys, even during camera warm-up.
+        if self.mcp.job.as_ref().is_some_and(|job| matches!(job.work, Work::Drive(_))) {
+            if let Some(mut job) = self.mcp.job.take() {
+                if let Work::Drive(trial) = &mut job.work {
+                    trial.frame(self, job.session);
+                }
+                self.mcp.job = Some(job);
+            }
+            return;
+        }
         let Some(drive) = self.mcp.drive.as_ref() else { return };
         let now = Instant::now();
         if let Some(keys) = drive.frame(now, self.world.main_origin(), self.world.rlva_sit_id())

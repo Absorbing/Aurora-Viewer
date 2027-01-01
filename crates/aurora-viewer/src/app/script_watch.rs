@@ -176,6 +176,14 @@ pub(super) struct Watches {
 }
 
 impl Watches {
+    // An explicit Stop supersedes the remembered intent to restart the
+    // script automatically when a failed compilation is corrected.
+    pub(super) fn stopped(&mut self, target: ScriptTarget) {
+        if let Some(mapping) = self.links.get_mut(&target) {
+            mapping.resume_after_failure = false;
+        }
+    }
+
     pub(super) fn mapped(&self, target: ScriptTarget) -> bool {
         self.links.contains_key(&target) || self.saving(target)
     }
@@ -252,11 +260,12 @@ impl App {
         root: String,
         relative: String,
         original: String,
+        compile: CompileTarget,
     ) -> Result<(), &'static str> {
         if !self.mcp_watch_enabled(&root) {
             return Err("script_watch_disabled");
         }
-        self.map_script_file(target, File::Mcp { root, relative }, original, CompileTarget::Mono, false)
+        self.map_script_file(target, File::Mcp { root, relative }, original, compile, false)
     }
 
     fn map_script_file(
@@ -572,6 +581,25 @@ mod tests {
             CompileTarget::Mono,
             false,
         )
+    }
+
+    #[test]
+    fn an_explicit_stop_cancels_resume_after_failed_compile_only_for_that_item() {
+        let mut watches = Watches::default();
+        let target = ScriptTarget {
+            object: Uuid::new_v4(),
+            item: Uuid::new_v4(),
+        };
+        let mut link = mapping(File::Local("Drive.lsl".into()));
+        link.resume_after_failure = true;
+        watches.links.insert(target, link);
+        watches.stopped(ScriptTarget {
+            item: Uuid::new_v4(),
+            ..target
+        });
+        assert!(watches.links[&target].resume_after_failure);
+        watches.stopped(target);
+        assert!(!watches.links[&target].resume_after_failure);
     }
 
     #[test]

@@ -265,9 +265,157 @@ pub(super) fn elements(app: &App, offset: Option<usize>) -> Result<Step, String>
     })))
 }
 
+/// Keep the original UUID and face locked throughout a held HUD gesture.
+/// Release on errors, revocation and manual takeover as well as normal completion.
+pub(super) struct Gesture {
+    object: Uuid,
+    face: u32,
+    points: Vec<[f32; 2]>,
+    duration_ms: u32,
+    dry_run: bool,
+    held: Option<Held>,
+}
+
+struct Held {
+    start: std::time::Instant,
+    last: std::time::Instant,
+    offset: Vec3,
+    position: Vec3,
+    release: NetCommand,
+    root: Uuid,
+    extent: [f32; 2],
+}
+
+fn interpolate(points: &[[f32; 2]], fraction: f32) -> [f32; 2] {
+    let t = fraction.clamp(0., 1.) * (points.len() - 1) as f32;
+    let i = t as usize;
+    let a = glam::Vec2::from_array(points[i]);
+    let b = glam::Vec2::from_array(points[(i + 1).min(points.len() - 1)]);
+    a.lerp(b, t.fract()).to_array()
+}
+
+impl Gesture {
+    pub fn new(object: Uuid, face: u32, points: Vec<[f32; 2]>, duration_ms: u32, dry_run: bool) -> Self {
+        Self {
+            object,
+            face,
+            points,
+            duration_ms,
+            dry_run,
+            held: None,
+        }
+    }
+    pub fn release(&mut self, app: &mut App) {
+        if let Some(h) = self.held.take()
+            && let NetCommand::ObjectRelease { handle, local_id, .. } = &h.release
+            && let Some(part) = app.world.objects.index_of_uuid(&self.object).and_then(|i| app.world.objects.get(i))
+            && part.key.region == *handle
+            && part.key.local_id == *local_id
+        {
+            app.send(h.release);
+        }
+    }
+    pub fn poll(&mut self, app: &mut App) -> Result<Step, String> {
+        if !(100..=5000).contains(&self.duration_ms) || !(1..=32).contains(&self.points.len()) {
+            return Err("invalid_hud_gesture".into());
+        }
+        let extent = hud_size(app)?;
+        let hit = |point| -> Result<_, String> {
+            let (i, root, surface) = pick(app, extent, point, Some(self.object))?;
+            if surface.face as i64 != i64::from(self.face) {
+                return Err("hud_face_changed".into());
+            }
+            if objects::locked(app, i) {
+                return Err("user_editing_linkset".into());
+            }
+            Ok((i, root, surface))
+        };
+        let now = std::time::Instant::now();
+        let w = &app.world;
+        if let Some(h) = &mut self.held {
+            let elapsed = h.start.elapsed().as_millis() as u32;
+            let finished = elapsed >= self.duration_ms;
+            let dt = h.last.elapsed().as_millis() as u32;
+            if !finished && dt < 100 && app.interactions.held.is_none() {
+                return Ok(Step::Wait);
+            }
+            let (i, root, surface) = hit(interpolate(&self.points, elapsed as f32 / self.duration_ms as f32))?;
+            if root != h.root || extent != h.extent {
+                return Err("hud_target_changed".into());
+            }
+            let part = w.objects.get(i).ok_or("missing_hud")?;
+            let handle = part.key.region;
+            let local_id = part.key.local_id;
+            let cmd = NetCommand::ObjectGrabUpdate {
+                handle,
+                object: self.object,
+                offset: h.offset,
+                position: h.position,
+                elapsed_ms: dt,
+                surface,
+            };
+            if !w.rlva_allows_command(&cmd, Uuid::nil()) {
+                return Err("hud_gesture_denied".into());
+            }
+            h.release = NetCommand::ObjectRelease { handle, local_id, surface };
+            h.last = now;
+            app.send(cmd);
+            if finished {
+                self.release(app);
+                return Ok(Step::Finish(
+                    json!({"ok":true,"object":self.object,"elapsed_ms":elapsed,"submitted":true}),
+                ));
+            }
+        } else {
+            for point in &self.points {
+                hit(*point)?;
+            }
+            let (i, root, surface) = hit(self.points[0])?;
+            let ri = w.objects.index_of_uuid(&root).ok_or("missing_hud")?;
+            let part = w.objects.get(i).ok_or("missing_hud")?;
+            let (position, rot, _) = crate::scene::Scene::object_transform(w, ri, now, 0).ok_or("hud_not_ready")?;
+            let clicked = crate::scene::Scene::object_transform(w, i, now, 0).ok_or("hud_not_ready")?.0;
+            let offset = rot.inverse() * (position - clicked) / w.hud_scale(i);
+            let handle = part.key.region;
+            let local_id = part.key.local_id;
+            let grab = NetCommand::ObjectGrab {
+                handle,
+                local_id,
+                offset,
+                surface,
+            };
+            let release = NetCommand::ObjectRelease { handle, local_id, surface };
+            if !w.rlva_allows_command(&grab, Uuid::nil()) || !w.rlva_allows_command(&release, Uuid::nil()) {
+                return Err("hud_gesture_denied".into());
+            }
+            if self.dry_run {
+                return Ok(Step::Finish(json!({"ok":true,"object":self.object,"submitted":false})));
+            }
+            self.held = Some(Held {
+                start: now,
+                last: now,
+                offset,
+                position,
+                root,
+                release,
+                extent,
+            });
+            app.send(grab);
+        }
+        Ok(Step::Wait)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gesture_endpoints_and_hold() {
+        assert_eq!(interpolate(&[[0.25, 0.5]], 0.9), [0.25, 0.5]);
+        let points = [[0., 0.], [0.5, 0.75], [0.75, 0.5]];
+        assert_eq!(interpolate(&points, 0.25), [0.25, 0.375]);
+        assert_eq!(interpolate(&points, 1.2), points[2]);
+    }
 
     #[test]
     fn hud_bounds_follow_rotation_zoom_and_reserved_area() {

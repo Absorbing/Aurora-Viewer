@@ -564,6 +564,15 @@ impl App {
         }
     }
 
+    pub(super) fn mcp_script_control_allowed(&self, target: ScriptTarget, write: bool) -> bool {
+        !target.object.is_nil()
+            && !self.world.rlva.has("showinv")
+            && (!write || self.world.rlva_can_save_script(target.object))
+            && self
+                .script_info(target)
+                .is_some_and(|info| if write { info.can_edit } else { info.can_read })
+    }
+
     pub(super) fn mcp_can_save_script(&self, target: ScriptTarget) -> bool {
         self.world.rlva_can_save_script(target.object)
             && self

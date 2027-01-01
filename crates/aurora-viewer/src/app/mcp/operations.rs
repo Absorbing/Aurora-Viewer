@@ -59,6 +59,59 @@ impl Target {
     }
 }
 
+/// A single transform can be in worn edit space or on a child. Unlike
+/// Verify, do not depend on GetObjectCost supporting non-root targets.
+pub(super) struct Readback {
+    target: Target,
+    tolerance: Tolerance,
+    requested: Option<Instant>,
+    observed: bool,
+}
+impl Readback {
+    pub fn new(target: Target, tolerance: Option<Tolerance>) -> Self {
+        Self {
+            target,
+            tolerance: tolerance.unwrap_or(Tolerance(5)),
+            requested: None,
+            observed: false,
+        }
+    }
+    pub fn poll(&mut self, app: &App) -> Result<Step, String> {
+        let id = self.target.object;
+        let idx = objects::readable(app, id)?;
+        let w = &app.world;
+        let o = w.objects.get(idx).ok_or("unknown_object")?;
+        if !app.demo && !self.observed {
+            if let Some(t) = self.requested {
+                return if t.elapsed() > Duration::from_secs(12) {
+                    Err("transform_readback_timeout".into())
+                } else {
+                    Ok(Step::Wait)
+                };
+            }
+            self.requested = Some(Instant::now());
+            return Ok(Step::send(NetCommand::RequestObjects {
+                handle: o.key.region,
+                local_ids: vec![o.key.local_id],
+            }));
+        }
+        let (p, r) = crate::build::worn_edit_values(w, idx)
+            .or_else(|| crate::scene::Scene::object_transform(w, idx, Instant::now(), 0).map(|(p, r, _)| (p, r)))
+            .ok_or("object_not_ready")?;
+        let scale_error = self
+            .target
+            .scale
+            .map(|v| (Vec3::from_array(v) - o.scale).abs().max_element() * 1000.);
+        let ok = self.target.matches(p, r, o.scale, self.tolerance) && scale_error.is_none_or(|s| s <= f32::from(self.tolerance.0));
+        let mut result = json!({"ok":ok,"object":id,"space":objects::space(w,idx),"position":p.to_array(),
+    "rotation":r.to_array(),"scale":o.scale.to_array(),"position_error_mm":self.target.error_mm(p),
+    "scale_error_mm":scale_error,"tolerance_mm":self.tolerance,"simulator_update":self.observed});
+        if !ok {
+            result["error"] = json!("transform_mismatch");
+        }
+        Ok(Step::Finish(result))
+    }
+}
 pub(super) struct Verify {
     targets: Vec<Target>,
     tolerance: Tolerance,
@@ -332,6 +385,15 @@ impl Sort {
 
 impl App {
     pub(in crate::app) fn mcp_observe_roots(&mut self, sent: Instant, updates: &[aurora_net::objects::ObjectUpdate]) {
+        if let Some(Work::WorldEdit(edit)) = self.mcp.job.as_mut().map(|j| &mut j.work) {
+            edit.observe(sent, updates);
+        }
+        if let Some(Work::Readback(check)) = self.mcp.job.as_mut().map(|j| &mut j.work)
+            && check.requested.is_some_and(|t| sent >= t)
+            && updates.iter().any(|o| o.full_id == check.target.object)
+        {
+            check.observed = true;
+        }
         if let Some(Work::Object(edit)) = self.mcp.job.as_mut().map(|j| &mut j.work) {
             edit.check.read.observe(sent, updates);
         }
@@ -346,6 +408,9 @@ impl App {
     }
 
     pub(in crate::app) fn mcp_cost_reply(&mut self, tag: u64, result: &Result<Llsd, String>) {
+        if let Some(Work::WorldEdit(edit)) = self.mcp.job.as_mut().map(|j| &mut j.work) {
+            edit.reply(tag, result);
+        }
         if let Some(Work::Object(edit)) = self.mcp.job.as_mut().map(|j| &mut j.work) {
             edit.check.read.reply(
                 tag,

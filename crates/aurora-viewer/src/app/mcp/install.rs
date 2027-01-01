@@ -380,6 +380,8 @@ impl Run {
                     source: s.source,
                     path: s.path,
                     watch: false,
+                    compile: None,
+                    running: None,
                     item: None,
                 }
             }

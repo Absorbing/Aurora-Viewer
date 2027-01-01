@@ -305,8 +305,8 @@ impl State {
                     .inventory
                     .items
                     .get(item)
-                    .filter(|it| matches!(it.asset_type, 0 | 6 | 7))
-                    .ok_or("expected_texture_object_or_notecard")?;
+                    .filter(|it| matches!(it.asset_type, 0 | 1 | 6 | 7 | 20))
+                    .ok_or("expected_texture_sound_object_notecard_or_animation")?;
                 if self.sent.is_some() {
                     let mut added = inv.items.iter().filter(|it| {
                         !self.old_ids.contains(&it.item_id) && it.name == source.name && i32::from(it.asset_type) == source.asset_type

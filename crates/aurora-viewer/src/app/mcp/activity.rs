@@ -108,7 +108,18 @@ impl Entry {
             | ReadNotecard { object, .. }
             | RenameObject { object, .. }
             | TakeCopy { object, .. } => Some(*object),
-            Inspect { object }
+            TakeObject { object, .. }
+            | HudGesture { object, .. }
+            | VerifyTransform { object, .. }
+            | ObjectDetails { object }
+            | EditObject { object, .. }
+            | Duplicate { object, .. }
+            | Unlink { object, .. }
+            | ScriptControl { object, .. }
+            | Wait { object, .. }
+            | TextReply { object, .. }
+            | Views { object: Some(object), .. }
+            | Inspect { object }
             | ScriptOutput { object, .. }
             | ScriptErrors { object }
             | ScriptSource { object, .. }
@@ -142,6 +153,30 @@ impl Entry {
             _ => row.object.into_iter().collect(),
         };
         match action {
+            Drive { steps, shots_ms, .. } => row.info.push(format!("{} inputs, {} photos", steps.len(), shots_ms.len())),
+            Views { angles, .. } => row.info.push(format!("{} views", if angles.is_empty() { 4 } else { angles.len() })),
+            ScriptControl { item: id, operation, .. } => row.info.push(format!("{operation:?} {id}")),
+            Wait { event, .. } => row.info.push(format!("{event:?}")),
+            EditObject {
+                faces,
+                physics,
+                description,
+                dry_run,
+                ..
+            } => {
+                if *dry_run {
+                    row.info.push("Preview".into());
+                }
+                if let Some(faces) = faces {
+                    row.info.push(format!("{} faces", faces.len()));
+                }
+                if physics.is_some() {
+                    row.info.push("Physics".into());
+                }
+                if description.is_some() {
+                    row.info.push("Description".into());
+                }
+            }
             Wear { item: id, dry_run, .. }
             | Unwear { item: id, dry_run }
             | MoveLayer { item: id, dry_run, .. }

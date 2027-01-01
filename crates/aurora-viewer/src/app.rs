@@ -5360,6 +5360,7 @@ impl App {
                 self.settings.save();
             }
             let mcp_shape = self.mcp_shape_loaded(item, asset, &result);
+            let mcp_wearable = self.mcp_wearable_loaded(item, asset, &result);
             let blender_shape = self.blender_shape_loaded(item, asset, &result);
             if self.wearable_ui.loaded(&mut self.world, item, asset, &result) {
                 return;
@@ -5370,7 +5371,7 @@ impl App {
             if self.shape_ui.loaded(&mut self.world, item, asset, &result) {
                 return;
             }
-            if blender_shape || mcp_shape {
+            if blender_shape || mcp_shape || mcp_wearable {
                 return;
             }
             if self.ao_ui.import == Some(item) {
@@ -5385,7 +5386,8 @@ impl App {
             return;
         }
         if let NetEvent::WearableSaved { request, result } = ev {
-            if self.mcp_shape_saved(request, &result) || self.wearable_saved(request, &result) {
+            if self.mcp_shape_saved(request, &result) || self.mcp_wearable_saved(request, &result) || self.wearable_saved(request, &result)
+            {
                 return;
             }
             if self.physics_saved(request, &result) {
@@ -5581,6 +5583,7 @@ impl App {
                 compile,
             } => {
                 self.build.contents.running.insert((object_id, item_id), (running, compile));
+                self.mcp_running_reply(object_id, item_id, running, compile);
                 self.script_editors.running(
                     aurora_net::scripts::ScriptTarget {
                         object: object_id,

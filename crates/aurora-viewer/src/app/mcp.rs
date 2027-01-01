@@ -4,6 +4,7 @@ mod activity;
 mod capture;
 mod controls;
 mod creator;
+mod events;
 pub(super) mod folder;
 mod hud;
 mod install;
@@ -23,7 +24,9 @@ mod scripts;
 mod shape;
 mod uploads;
 mod wardrobe;
+mod wearable;
 mod wire;
+mod world_edit;
 mod worn;
 
 use super::{App, Screen};
@@ -45,6 +48,105 @@ enum Surface {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    Wearable {
+        item: Uuid,
+    },
+    EditWearable {
+        item: Uuid,
+        name: String,
+        tint: Option<[f32; 3]>,
+        #[serde(default)]
+        textures: Vec<wearable::Texture>,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    TakeObject {
+        object: Uuid,
+        confirm: Uuid,
+        folder: Option<Uuid>,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    HudGesture {
+        object: Uuid,
+        face: u32,
+        points: Vec<[f32; 2]>,
+        duration_ms: u32,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    VerifyTransform {
+        object: Uuid,
+        position: Option<[f32; 3]>,
+        scale: Option<[f32; 3]>,
+        rotation: Option<[f32; 4]>,
+        tolerance_mm: Option<operations::Tolerance>,
+    },
+    ScriptControl {
+        object: Uuid,
+        item: Uuid,
+        operation: scripts::Control,
+    },
+    Wait {
+        object: Uuid,
+        event: events::Event,
+        after_ms: Option<u64>,
+        timeout_ms: Option<u32>,
+        text: Option<String>,
+    },
+    Drive {
+        steps: Vec<controls::Segment>,
+        #[serde(default)]
+        shots_ms: Vec<u32>,
+        #[serde(default)]
+        view: capture::View,
+    },
+    Views {
+        object: Option<Uuid>,
+        #[serde(default)]
+        angles: Vec<f32>,
+        distance: Option<f32>,
+        elevation: Option<f32>,
+        offset: Option<[f32; 3]>,
+        #[serde(default)]
+        view: capture::View,
+        wait_ready_ms: Option<u32>,
+    },
+    ObjectDetails {
+        object: Uuid,
+    },
+    EditObject {
+        object: Uuid,
+        faces: Option<Vec<world_edit::Face>>,
+        physics: Option<world_edit::Physics>,
+        description: Option<String>,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    Duplicate {
+        object: Uuid,
+        offset: [f32; 3],
+        #[serde(default)]
+        dry_run: bool,
+    },
+    Unlink {
+        object: Uuid,
+        root: Uuid,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    CreatePrim {
+        kind: String,
+        position: [f32; 3],
+        scale: [f32; 3],
+        #[serde(default)]
+        dry_run: bool,
+    },
+    TextReply {
+        object: Uuid,
+        dialog: u64,
+        text: String,
+    },
     Connect,
     Recovery {
         job: Option<Uuid>,
@@ -57,6 +159,7 @@ enum Action {
         offset: Option<usize>,
     },
     ImportScript {
+        compile: Option<scripts::Runtime>,
         path: String,
         name: Option<String>,
         #[serde(default)]
@@ -298,6 +401,8 @@ enum Action {
         objects: Vec<Uuid>,
     },
     Script {
+        compile: Option<scripts::Runtime>,
+        running: Option<bool>,
         object: Uuid,
         name: String,
         source: Option<String>,
@@ -326,6 +431,21 @@ enum Action {
 impl Action {
     fn label(&self) -> &'static str {
         match self {
+            Self::ScriptControl { .. } => "script_control",
+            Self::Wait { .. } => "wait",
+            Self::Drive { .. } => "drive",
+            Self::Views { .. } => "views",
+            Self::ObjectDetails { .. } => "object_details",
+            Self::EditObject { .. } => "edit_object",
+            Self::Duplicate { .. } => "duplicate",
+            Self::Unlink { .. } => "unlink",
+            Self::CreatePrim { .. } => "create_prim",
+            Self::TextReply { .. } => "text_reply",
+            Self::TakeObject { .. } => "take_object",
+            Self::HudGesture { .. } => "hud_gesture",
+            Self::VerifyTransform { .. } => "verify_transform",
+            Self::Wearable { .. } => "wearable",
+            Self::EditWearable { .. } => "edit_wearable",
             Self::Connect => "connect",
             Self::Recovery { .. } => "recovery",
             Self::Controls { .. } => "controls",
@@ -478,6 +598,13 @@ struct Job {
 }
 
 enum Work {
+    Wearable(Box<wearable::Change>),
+    Gesture(Box<hud::Gesture>),
+    Readback(Box<operations::Readback>),
+    Drive(Box<controls::Trial>),
+    Views(Box<capture::Views>),
+    Wait(Box<events::Wait>),
+    WorldEdit(Box<world_edit::Edit>),
     Worn(usize),
     AttachmentPoints,
     Wardrobe(Box<wardrobe::Change>),
@@ -590,6 +717,9 @@ impl App {
         self.mcp_interrupt_builds();
         self.mcp_finish_run(Some("cancelled".into()));
         if let Some(mut job) = self.mcp.job.take() {
+            if let Work::Gesture(g) = &mut job.work {
+                g.release(self);
+            }
             if let Work::Object(edit) = &mut job.work {
                 edit.release(self);
             }
@@ -671,6 +801,7 @@ impl App {
                 Work::Worn(offset) => worn::list(self, *offset),
                 Work::AttachmentPoints => worn::points(self),
                 Work::Wardrobe(change) => change.poll(self),
+                Work::Wearable(change) => change.poll(self),
                 Work::Shape(change) => change.poll(self),
                 Work::Verify(v) => v.poll(self),
                 Work::Confirm(v) => v.poll(self),
@@ -687,6 +818,12 @@ impl App {
                 Work::Hud(photo) => photo.poll(self),
                 Work::Recovery(query, id) => query.poll(self, *id),
                 Work::Burst(burst) => burst.poll(self),
+                Work::Drive(trial) => trial.poll(self, job.session),
+                Work::Views(views) => views.poll(self),
+                Work::Wait(wait) => wait.poll(self, job.session),
+                Work::WorldEdit(edit) => edit.poll(self),
+                Work::Readback(check) => check.poll(self),
+                Work::Gesture(g) => g.poll(self),
             }
             .unwrap_or_else(|reason| {
                 if matches!(reason.as_str(), "user_editing" | "outfit_busy") && free.is_some_and(|limit| job.began.elapsed() < limit) {
@@ -703,6 +840,9 @@ impl App {
                 if let Work::Import(task) = &job.work {
                     task.finish(self, &mut result);
                 }
+                if let Work::Gesture(g) = &mut job.work {
+                    g.release(self);
+                }
                 if let Work::Object(edit) = &mut job.work {
                     edit.release(self);
                 }
@@ -712,6 +852,12 @@ impl App {
                 self.mcp.record(job.session, &job.activity, &mut result);
                 if let Work::Capture(photo) = &mut job.work {
                     self.mcp.picture(&result, &result, photo);
+                }
+                if let Work::Drive(trial) = &mut job.work {
+                    trial.record(&mut self.mcp, &result);
+                }
+                if let Work::Views(views) = &mut job.work {
+                    views.record(&mut self.mcp, &result);
                 }
                 if let Work::Burst(burst) = &mut job.work {
                     burst.record(&mut self.mcp, &result);
@@ -791,7 +937,8 @@ impl App {
             self.mcp_answer(
                 reply,
                 json!({
-                    "ok":true, "demo":self.demo, "ready":ready, "busy":busy,"job":self.mcp.run.as_ref().map(|r|r.report.job),
+                    "ok":true, "demo":self.demo, "ready":ready, "busy":busy,
+ "account":ready.then_some(self.mcp.agent), "region_origin":ready.then(||self.world.main_origin()), "bridge_api":4,"job":self.mcp.run.as_ref().map(|r|r.report.job),
                     "active_build":self.mcp.live.get(&session).filter(|_|ready && !self.world.rlva.has("showinv")).map(reports::Report::brief),
                     "limit":self.mcp.limit, "remaining":self.mcp.remaining, "uploads":!folder.is_empty(),
                     "remembered":self.mcp.journal.trusted(session),"background_fps_target":self.mcp.fps_target,"hud_access":self.mcp.hud_access,
@@ -832,7 +979,14 @@ impl App {
             self.mcp_answer(reply, result);
             return;
         }
-        if !ready || busy || (self.mcp.preview.is_some() && matches!(action, Action::Screenshot { .. } | Action::Burst { .. })) {
+        if !ready
+            || busy
+            || (self.mcp.preview.is_some()
+                && matches!(
+                    action,
+                    Action::Screenshot { .. } | Action::Burst { .. } | Action::Drive { .. } | Action::Views { .. }
+                ))
+        {
             let mut result = error(if ready { "busy" } else { "not_ready_or_restricted" });
             if ready && self.mcp.live.contains_key(&session) {
                 let activity = activity::Entry::begin(self, &action, session);
@@ -870,6 +1024,10 @@ impl App {
             return;
         }
         let wait = match &action {
+            Action::ScriptControl {
+                operation: scripts::Control::Status,
+                ..
+            } => None,
             Action::Script { .. }
             | Action::RenameContent { .. }
             | Action::RemoveScript { .. }
@@ -890,6 +1048,14 @@ impl App {
             | Action::MoveLayer { .. }
             | Action::AdjustShape { .. }
             | Action::RestoreShape { .. }
+            | Action::EditWearable { .. }
+            | Action::TakeObject { .. }
+            | Action::HudGesture { .. }
+            | Action::ScriptControl { .. }
+            | Action::TextReply { .. }
+            | Action::EditObject { .. }
+            | Action::Duplicate { .. }
+            | Action::Unlink { .. }
             | Action::TakeCopy { .. } => wait_until_free_ms,
             _ => None,
         };
@@ -922,6 +1088,45 @@ impl App {
         let method = action.label();
         let activity = activity::Entry::begin(self, &action, session);
         let work = match action {
+            Action::Drive { steps, shots_ms, view } => Work::Drive(Box::new(controls::Trial::new(steps, shots_ms, view))),
+            Action::Views { .. } => Work::Views(Box::new(capture::Views::new(action))),
+            Action::ScriptControl { object, item, operation } => Work::Script(scripts::Script::control(object, item, operation)),
+            Action::Wait {
+                object,
+                event,
+                after_ms,
+                timeout_ms,
+                text,
+            } => Work::Wait(Box::new(events::Wait::new(object, event, after_ms, timeout_ms, text))),
+            Action::HudGesture {
+                object,
+                face,
+                points,
+                duration_ms,
+                dry_run,
+            } => Work::Gesture(Box::new(hud::Gesture::new(object, face, points, duration_ms, dry_run))),
+            Action::VerifyTransform {
+                object,
+                position,
+                rotation,
+                scale,
+                tolerance_mm,
+            } => Work::Readback(Box::new(operations::Readback::new(
+                operations::Target {
+                    object,
+                    position,
+                    rotation,
+                    scale,
+                },
+                tolerance_mm,
+            ))),
+            a @ (Action::TakeObject { .. }
+            | Action::ObjectDetails { .. }
+            | Action::EditObject { .. }
+            | Action::Duplicate { .. }
+            | Action::Unlink { .. }
+            | Action::CreatePrim { .. }) => Work::WorldEdit(Box::new(world_edit::Edit::new(a))),
+            Action::Wearable { .. } | Action::EditWearable { .. } => Work::Wearable(Box::new(wearable::Change::new(action))),
             Action::Worn { offset } => Work::Worn(offset.unwrap_or(0)),
             Action::AttachmentPoints => Work::AttachmentPoints,
             Action::Wear { .. } | Action::Unwear { .. } | Action::MoveLayer { .. } => {
@@ -930,9 +1135,12 @@ impl App {
             Action::Shape | Action::AdjustShape { .. } | Action::RestoreShape { .. } => Work::Shape(Box::new(shape::Change::new(action))),
             Action::SaveManifest { plan } => Work::Manifest(Box::new(manifest::Request::save(plan))),
             Action::Manifests { id } => Work::Manifest(Box::new(manifest::Request::read(id))),
-            Action::ImportScript { path, name, watch } => {
-                Work::InventoryScript(Box::new(inventory_script::Import::new(self, path, name, watch)))
-            }
+            Action::ImportScript {
+                path,
+                name,
+                watch,
+                compile,
+            } => Work::InventoryScript(Box::new(inventory_script::Import::new(self, path, name, watch, compile))),
             Action::PutContent { .. }
             | Action::ReadNotecard { .. }
             | Action::WriteNotecard { .. }
@@ -968,13 +1176,15 @@ impl App {
             Action::Contents { object, offset } => Work::Script(scripts::Script::list(object, offset.unwrap_or(0))),
             Action::ScriptSource { object, item } => Work::Script(scripts::Script::read(object, item)),
             Action::Script {
+                compile,
+                running,
                 object,
                 name,
                 source,
                 path,
                 item,
                 watch,
-            } => Work::Script(scripts::Script::input(self, object, name, source, path, item, watch)),
+            } => Work::Script(scripts::Script::input(self, object, name, source, path, item, watch).options(compile, running)),
             Action::Burst {
                 count,
                 interval_ms,

@@ -3,7 +3,7 @@ use super::{App, Step, Work, folder, operations::valid_name};
 use aurora_net::{
     NetCommand,
     inventory::InvItem,
-    scripts::{ScriptSaved, ScriptTarget},
+    scripts::{CompileTarget, ScriptSaved, ScriptTarget},
 };
 use serde_json::{Value, json};
 use std::{
@@ -17,6 +17,7 @@ pub(super) struct Import {
     path: String,
     name: String,
     watch: bool,
+    compile: CompileTarget,
     load: Receiver<Result<String, String>>,
     original: String,
     pending: Option<(Uuid, Uuid)>,
@@ -24,7 +25,7 @@ pub(super) struct Import {
 }
 
 impl Import {
-    pub(super) fn new(app: &App, path: String, name: Option<String>, watch: bool) -> Self {
+    pub(super) fn new(app: &App, path: String, name: Option<String>, watch: bool, compile: Option<super::scripts::Runtime>) -> Self {
         let root = app.mcp.root.trim().to_owned();
         let name = name.unwrap_or_else(|| {
             Path::new(&path)
@@ -48,6 +49,7 @@ impl Import {
             path,
             name,
             watch,
+            compile: compile.map_or(CompileTarget::Mono, super::scripts::Runtime::target),
             load,
             original: String::new(),
             pending: None,
@@ -69,7 +71,11 @@ impl Import {
         if !app.mcp_watch_enabled(&self.root) {
             return Err("script_import_disabled".into());
         }
-        let (parent, import) = app.inventory_script_options().ok_or("scripts_folder_unavailable")?;
+        let (parent, mut import) = app.inventory_script_options().ok_or("scripts_folder_unavailable")?;
+        if self.compile == CompileTarget::LslLuau && !app.world.main().is_some_and(|r| r.lua_scripts) {
+            return Err("lsl_luau_unavailable".into());
+        }
+        import.compile = self.compile;
         let request = Uuid::new_v4();
         self.pending = Some((request, parent));
         if self.watch {
@@ -109,6 +115,7 @@ impl App {
         }
         // Some grids confirm the inventory asset without running a compiler.
         let accepted = !saved.asset.is_nil() && saved.compiled && saved.errors.is_empty();
+        let compile = task.compile;
         let mapping = (accepted && task.watch).then(|| (task.root.clone(), task.path.clone(), std::mem::take(&mut task.original)));
         let mut it = item.clone();
         if !saved.asset.is_nil() {
@@ -124,7 +131,7 @@ impl App {
                 if !self.mcp_watch_enabled(&root) {
                     return Err("script_mapping_disabled");
                 }
-                self.watch_mcp_script(target, root, path, original)
+                self.watch_mcp_script(target, root, path, original, compile)
             })
             .transpose();
         let error = if saved.asset.is_nil() {
@@ -137,7 +144,7 @@ impl App {
         if let Some(task) = self.pending_import(request) {
             task.result = Some(
                 json!({"ok":error.is_none(),"error":error,"item":item.id,"name":item.name,"folder":item.parent,
-                "compiled":saved.checked && accepted,"checked":saved.checked,"errors":saved.errors,"watch":matches!(mapped,Ok(Some(())))}),
+                "compile":super::scripts::target_name(compile),"compiled":saved.checked && accepted,"checked":saved.checked,"errors":saved.errors,"watch":matches!(mapped,Ok(Some(())))}),
             );
         }
         true

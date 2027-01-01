@@ -253,7 +253,7 @@ fn overlaps(world: &crate::world::World, idx: usize, mut editing: impl Iterator<
     editing.any(|i| build::root_of(world, i) == root)
 }
 
-fn space(w: &crate::world::World, idx: usize) -> &'static str {
+pub(super) fn space(w: &crate::world::World, idx: usize) -> &'static str {
     match build::select_type(w, idx) {
         SelectType::World => "region",
         SelectType::Attachment => "attachment",
@@ -296,6 +296,8 @@ fn inventory(app: &App, query: &str, kind: Option<&str>, offset: usize) -> Resul
     let filter = match kind {
         None | Some("clothing" | "attachment" | "shape") => None,
         Some("texture") => Some(0),
+        Some("sound") => Some(1),
+        Some("animation") => Some(20),
         Some("object") => Some(6),
         Some("notecard") => Some(7),
         Some("mesh") => Some(49),
@@ -831,6 +833,9 @@ impl App {
     }
 
     pub(in crate::app) fn mcp_link_props(&mut self, props: &[aurora_net::build::ObjectProps]) {
+        if let Some(Work::WorldEdit(edit)) = self.mcp.job.as_mut().map(|j| &mut j.work) {
+            edit.properties(props);
+        }
         if let Some(Work::Creator(change)) = self.mcp.job.as_mut().map(|job| &mut job.work) {
             change.properties(props);
         }

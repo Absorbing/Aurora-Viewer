@@ -9,6 +9,56 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+// MCP accepts LSL source only. Native SLua and LSL running on the Luau VM
+// have distinct source formats even when the simulator uses the same VM.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Runtime {
+    Mono,
+    Lsl2,
+    LslLuau,
+}
+
+impl Runtime {
+    pub(super) fn target(self) -> CompileTarget {
+        match self {
+            Self::Mono => CompileTarget::Mono,
+            Self::Lsl2 => CompileTarget::Lsl2,
+            Self::LslLuau => CompileTarget::LslLuau,
+        }
+    }
+}
+
+pub(super) fn target_name(target: CompileTarget) -> &'static str {
+    match target {
+        CompileTarget::LslLuau => "lsl_luau",
+        other => other.name(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Control {
+    Status,
+    Start,
+    Stop,
+    Reset,
+}
+
+impl Control {
+    fn expected(self) -> Option<bool> {
+        match self {
+            Self::Start => Some(true),
+            Self::Stop => Some(false),
+            Self::Status | Self::Reset => None,
+        }
+    }
+}
+
+fn confirmed(expected: Option<bool>, observed: Option<bool>) -> bool {
+    observed.is_some_and(|running| expected.is_none_or(|goal| running == goal))
+}
+
 pub(super) struct Script {
     object: Uuid,
     name: String,
@@ -18,6 +68,10 @@ pub(super) struct Script {
     stage: Stage,
     list_offset: Option<usize>,
     reading: bool,
+    control: Option<Control>,
+    compile: CompileTarget,
+    running: bool,
+    observed: Option<(bool, Option<CompileTarget>)>,
     file: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
 }
 
@@ -130,6 +184,7 @@ enum Stage {
     Inserted(Instant),
     Saving(Uuid),
     Saved(Result<ScriptSaved, String>),
+    Sent(Instant),
     Running(Instant, Instant),
 }
 
@@ -153,8 +208,31 @@ impl Script {
             stage: Stage::Start,
             list_offset: None,
             reading: false,
+            control: None,
+            compile: CompileTarget::Mono,
+            running: true,
+            observed: None,
             watch: None,
             file: None,
+        }
+    }
+
+    pub(super) fn control(object: Uuid, item: Uuid, operation: Control) -> Self {
+        Self {
+            control: Some(operation),
+            ..Self::new(object, String::new(), String::new(), Some(item))
+        }
+    }
+
+    pub(super) fn options(mut self, compile: Option<Runtime>, running: Option<bool>) -> Self {
+        self.compile = compile.unwrap_or(Runtime::Mono).target();
+        self.running = running.unwrap_or(true);
+        self
+    }
+
+    fn observe(&mut self, object: Uuid, item: Uuid, running: bool, compile: Option<CompileTarget>) {
+        if matches!(self.stage, Stage::Running(..)) && self.object == object && self.item == Some(item) {
+            self.observed = Some((running, compile));
         }
     }
 
@@ -202,7 +280,10 @@ impl Script {
 
     pub(super) fn poll(&mut self, app: &mut App) -> Result<Step, String> {
         let object = self.object;
-        let read_only = self.reading || self.list_offset.is_some();
+        let read_only = self.reading || self.list_offset.is_some() || self.control == Some(Control::Status);
+        if self.control.is_some() && app.world.rlva.has("showinv") {
+            return Err("inventory_query_refused".into());
+        }
         if self.watch.as_ref().is_some_and(|(root, _)| !app.mcp_watch_enabled(root)) {
             return Err("script_mapping_disabled".into());
         }
@@ -240,7 +321,7 @@ impl Script {
         };
         let now = Instant::now();
         match &self.stage {
-            Stage::Start if self.list_offset.is_some() || self.reading => {
+            Stage::Start if self.list_offset.is_some() || self.reading || self.control.is_some() => {
                 self.stage = Stage::Listing(generation, false, now);
                 Ok(list())
             }
@@ -255,6 +336,9 @@ impl Script {
                 Ok(Step::Wait)
             }
             Stage::Start => {
+                if self.compile == CompileTarget::LslLuau && !app.world.main().is_some_and(|r| r.lua_scripts) {
+                    return Err("lsl_luau_unavailable".into());
+                }
                 if self.name.trim().is_empty()
                     || self.name.len() > 63
                     || self.name.trim() != self.name
@@ -290,6 +374,50 @@ impl Script {
                         Ok(Step::Wait)
                     };
                 };
+                if let Some(operation) = self.control {
+                    let item = self.item.filter(|id| !id.is_nil()).ok_or("missing_task_item")?;
+                    let target = ScriptTarget { object, item };
+                    let it = inv
+                        .items
+                        .iter()
+                        .find(|it| it.item_id == item && !it.is_folder && it.asset_type == contents::AT_LSL_TEXT)
+                        .ok_or("task_script_not_found")?;
+                    if !app.mcp_script_control_allowed(target, !read_only) {
+                        return Err("script_control_denied".into());
+                    }
+                    if !read_only && app.script_watch.saving(target) {
+                        return Err("script_save_pending".into());
+                    }
+                    self.name = it.name.clone();
+                    let command = match operation {
+                        Control::Status => {
+                            self.stage = Stage::Running(now, now);
+                            BuildCmd::GetScriptRunning {
+                                handle,
+                                object_id: object,
+                                item_id: item,
+                            }
+                        }
+                        Control::Start | Control::Stop => {
+                            self.stage = Stage::Sent(now);
+                            BuildCmd::SetScriptRunning {
+                                handle,
+                                object_id: object,
+                                item_id: item,
+                                running: operation == Control::Start,
+                            }
+                        }
+                        Control::Reset => {
+                            self.stage = Stage::Sent(now);
+                            BuildCmd::ScriptReset {
+                                handle,
+                                object_id: object,
+                                item_id: item,
+                            }
+                        }
+                    };
+                    return Ok(Step::send(NetCommand::Build(command)));
+                }
                 if self.reading {
                     let item = self.item.filter(|id| !id.is_nil()).ok_or("missing_task_item")?;
                     let target = ScriptTarget { object, item };
@@ -386,8 +514,8 @@ impl Script {
                         std::mem::take(&mut self.source)
                     },
                     options: ScriptOptions {
-                        compile: CompileTarget::Mono,
-                        running: true,
+                        compile: self.compile,
+                        running: self.running,
                         experience: Uuid::nil(),
                     },
                 }))
@@ -431,13 +559,27 @@ impl Script {
                         root.clone(),
                         path.clone(),
                         std::mem::take(&mut self.source),
+                        self.compile,
                     ) {
                         return Ok(Step::Finish(
                             json!({"ok":false,"object":object,"item":item,"compiled":true,"watch":false,"error":reason}),
                         ));
                     }
                 }
-                app.build.contents.running.remove(&(object, item));
+                self.stage = Stage::Running(now, now);
+                Ok(Step::send(NetCommand::Build(BuildCmd::GetScriptRunning {
+                    handle,
+                    object_id: object,
+                    item_id: item,
+                })))
+            }
+            Stage::Sent(at) => {
+                // The simulator gives reset no acknowledgement. Query running
+                // separately and report exactly what that query establishes.
+                if at.elapsed() < Duration::from_millis(200) {
+                    return Ok(Step::Wait);
+                }
+                let item = self.item.ok_or("missing_task_item")?;
                 self.stage = Stage::Running(now, now);
                 Ok(Step::send(NetCommand::Build(BuildCmd::GetScriptRunning {
                     handle,
@@ -447,10 +589,33 @@ impl Script {
             }
             Stage::Running(start, last) => {
                 let item = self.item.ok_or("missing_task_item")?;
-                let running = app.build.contents.running.get(&(object, item)).map(|(running, _)| *running);
-                if running == Some(true) || start.elapsed() > Duration::from_secs(8) {
-                    return Ok(Step::Finish(json!({"ok":running==Some(true),"object":object,"item":item,
-                        "compiled":true,"watch":self.watch.is_some(),"running":running,"errors":[],"error":(running!=Some(true)).then_some("running_unconfirmed")})));
+                let state = self.observed;
+                let running = state.map(|(running, _)| running);
+                let expected = self.control.map_or(Some(self.running), Control::expected);
+                let runtime = state.and_then(|(_, vm)| vm);
+                let wrong_vm = self.control.is_none() && runtime.is_some_and(|vm| vm != self.compile);
+                let ok = confirmed(expected, running) && !wrong_vm;
+                if ok || start.elapsed() > Duration::from_secs(8) {
+                    let mut reply = json!({"ok":ok,"object":object,"item":item,"name":self.name,
+                        "running":running,"runtime":runtime.map(target_name),
+                        "error":(!ok).then_some(if wrong_vm {"compile_target_mismatch"} else {"running_unconfirmed"})});
+                    if let Some(operation) = self.control {
+                        if ok && operation == Control::Stop {
+                            app.script_watch.stopped(ScriptTarget { object, item });
+                        }
+                        reply["operation"] = json!(operation);
+                        reply["submitted"] = json!(operation != Control::Status);
+                        if operation == Control::Reset {
+                            reply["reset_confirmed"] = json!(false);
+                        }
+                    } else {
+                        reply["compile"] = json!(target_name(self.compile));
+                        reply["runtime_verified"] = json!(runtime.map(|vm| vm == self.compile));
+                        reply["compiled"] = json!(true);
+                        reply["watch"] = json!(self.watch.is_some());
+                        reply["errors"] = json!([]);
+                    }
+                    return Ok(Step::Finish(reply));
                 }
                 if last.elapsed() < Duration::from_secs(1) {
                     return Ok(Step::Wait);
@@ -467,6 +632,14 @@ impl Script {
 }
 
 impl App {
+    // The shared cache is also used by the script editor and the file watcher.
+    // Wait for the live reply without deleting their last known running state.
+    pub(in crate::app) fn mcp_running_reply(&mut self, object: Uuid, item: Uuid, running: bool, compile: Option<CompileTarget>) {
+        if let Some(Work::Script(script)) = self.mcp.job.as_mut().map(|job| &mut job.work) {
+            script.observe(object, item, running, compile);
+        }
+    }
+
     pub(in crate::app) fn mcp_source_reply(&mut self, request: Uuid, target: ScriptTarget, result: &Result<String, String>) -> bool {
         if let Some(Work::Script(script)) = self.mcp.job.as_mut().map(|job| &mut job.work)
             && matches!(script.stage, Stage::Loading(id, _) if id == request)
@@ -495,6 +668,45 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_and_running_are_independent_and_default_to_running_mono() {
+        let script = || Script::new(Uuid::nil(), String::new(), String::new(), None);
+        let default = script().options(None, None);
+        assert!(default.running);
+        assert_eq!(default.compile, CompileTarget::Mono);
+        for label in ["lsl2", "mono", "lsl_luau"] {
+            let runtime = serde_json::from_value::<Runtime>(json!(label)).unwrap();
+            let stopped = script().options(Some(runtime), Some(false));
+            assert_eq!(target_name(stopped.compile), label);
+            assert!(!stopped.running);
+        }
+        assert!(serde_json::from_value::<Runtime>(json!("luau")).is_err());
+    }
+
+    #[test]
+    fn script_status_requires_a_fresh_reply_for_the_exact_task_item() {
+        let (object, item) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut script = Script::control(object, item, Control::Status);
+        script.observe(object, item, true, None);
+        assert!(script.observed.is_none());
+        let now = Instant::now();
+        script.stage = Stage::Running(now, now);
+        script.observe(Uuid::new_v4(), item, true, None);
+        script.observe(object, Uuid::new_v4(), true, None);
+        assert!(script.observed.is_none());
+        script.observe(object, item, false, Some(CompileTarget::Lsl2));
+        assert_eq!(script.observed, Some((false, Some(CompileTarget::Lsl2))));
+    }
+
+    #[test]
+    fn control_verifies_the_requested_state_and_never_assumes_missing_replies() {
+        for operation in [Control::Status, Control::Reset, Control::Start, Control::Stop] {
+            assert!(!confirmed(operation.expected(), None));
+            assert_eq!(confirmed(operation.expected(), Some(true)), operation != Control::Stop);
+            assert_eq!(confirmed(operation.expected(), Some(false)), operation != Control::Start);
+        }
+    }
 
     #[test]
     fn saving_an_asset_does_not_imply_successful_compilation() {
