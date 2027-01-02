@@ -175,10 +175,25 @@ pub(super) fn wearer(world: &World, idx: usize) -> Option<usize> {
     None
 }
 
-pub(super) fn mcp_rez(world: &World, item: Uuid, eye: Vec3, target: Vec3, under_land: bool) -> Result<BuildCmd, &'static str> {
-    let drop = prepare(world, item, eye, (target, None), false, true, under_land)?;
+pub(super) fn mcp_rez(
+    world: &World,
+    item: Uuid,
+    eye: Vec3,
+    surface: (Vec3, Option<usize>),
+    under_land: bool,
+) -> Result<BuildCmd, &'static str> {
+    // A normal drop can put a non-object into the supporting prim's
+    // contents. MCP rez must only ever send a copy of an inventory object.
+    cargo(world, item, false)?;
+    let drop = prepare(world, item, eye, surface, false, true, under_land)?;
     if drop.consume.is_some() {
         return Err("copyable_item_required");
+    }
+    let BuildCmd::RezInventory(rez) = &drop.command else {
+        return Err("rez-object-only");
+    };
+    if Some(rez.handle) != world.main_region {
+        return Err("rez-no-surface");
     }
     Ok(drop.command)
 }
@@ -1020,11 +1035,32 @@ mod tests {
         let w = world();
         let point = Vec3::new(140.0, 130.0, 32.0);
         let eye = point + Vec3::new(3.0, 0.0, 4.0);
-        let BuildCmd::RezInventory(copy) = mcp_rez(&w, item(8100), eye, point, true).unwrap() else {
-            panic!("expected RezObject");
-        };
-        assert!(!copy.remove && copy.selected);
-        assert!(mcp_rez(&w, item(8109), eye, point, true).is_err());
+        for support in [None, Some(object(&w))] {
+            let surface = (point, support);
+            let BuildCmd::RezInventory(copy) = mcp_rez(&w, item(8100), eye, surface, true).unwrap() else {
+                panic!("expected RezObject");
+            };
+            assert!(!copy.remove && copy.selected);
+            assert_eq!(copy.target, support.map_or(Uuid::nil(), |idx| w.objects.get(idx).unwrap().full_id));
+            assert_eq!(copy.ray_start, eye);
+            assert_eq!(copy.ray_end, point);
+            assert!(mcp_rez(&w, item(8109), eye, surface, true).is_err());
+        }
+    }
+
+    #[test]
+    fn mcp_rez_cannot_drop_a_script_into_the_support_or_consume_a_trashed_item() {
+        let mut w = world();
+        let point = Vec3::new(140.0, 130.0, 32.0);
+        let surface = (point, Some(object(&w)));
+        let eye = point + Vec3::Z * 2.0;
+        w.inventory.items.get_mut(&item(8100)).unwrap().asset_type = 10;
+        assert!(matches!(mcp_rez(&w, item(8100), eye, surface, true), Err("rez-object-only")));
+        let trash = rules::system(&w.inventory, 14).expect("trash");
+        let obj = w.inventory.items.get_mut(&item(8100)).unwrap();
+        obj.asset_type = 6;
+        obj.parent = trash;
+        assert!(matches!(mcp_rez(&w, item(8100), eye, surface, true), Err("copyable_item_required")));
     }
 
     #[test]

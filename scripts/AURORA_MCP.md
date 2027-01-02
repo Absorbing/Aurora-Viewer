@@ -665,11 +665,20 @@ source items, uploads and additional inventory UUIDs specified in each
 package's `sort` list. Omit the folder to leave inventory where it is.
 
 For precise placement, pass `"rez_path":"vertical"` to `aurora_rez` or
-inside the `plan` of `aurora_install`. The ray starts two metres above
-the requested point and ends at it, independent of the camera. The default
-`camera` path keeps the existing ray from the viewer. The simulator may
-move the initial placement. Check the candidate before editing it.
-An install confirms the item's identity, then sets the exact transform.
+inside the `plan` of `aurora_install`. Both inventory paths look for a
+surface at the requested XY, up to 16 m below the target. The vertical
+ray starts two metres above the target, independent of the camera.
+The default `camera` ray starts at the viewer camera. Both aim at the
+ground or through the supporting prim. On a sky platform, choose a point
+over a visible part of the floor.
+
+The result keeps the requested `target` separate from `surface.position`
+and `surface.object` (the supporting prim UUID, or null for terrain).
+If the viewer cannot find a suitable surface it returns `rez_no_surface`
+with `submitted:false`. Wait for geometry to load or choose a different
+point. Simulator collision shapes can differ from what the viewer sees.
+Check the actual candidate before editing it. An install confirms the
+item's identity, then sets the exact transform.
 
 Pass `"tolerance_mm":5` to `aurora_verify` or inside the install `plan`
 for a 5 mm check. The allowed range is 1 to 50 whole millimetres. The
@@ -783,6 +792,8 @@ and replies longer than 250 UTF-8 bytes are refused.
   and physics. Use `dry_run` first. Check `verified` and failed faces.
   Use `aurora_apply` for asset assignment. PBR overrides are read-only.
 - `aurora_create_prim` and `aurora_duplicate` return candidates to inspect.
+  A dry run of `aurora_create_prim` reports the support surface without
+  sending an object creation request.
   `aurora_unlink` requires a child and its expected root. `aurora_take_object`
   removes an owned world root by taking it into inventory. The `confirm`
   parameter must repeat its UUID. Use `aurora_take_copy` to keep it in-world.

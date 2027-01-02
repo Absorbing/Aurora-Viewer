@@ -37,6 +37,100 @@ fn mcp_vertical_rez_never_consults_the_camera() {
     assert_eq!(RezPath::default().origin(target, || Vec3::X), Vec3::X);
 }
 
+// The requested centre is not a hit. Search at the requested XY, even
+// for a camera ray, so an intervening wall cannot change the destination.
+// Keep the search inside the existing 16 m inventory candidate check.
+const MAX_REZ_DROP: f32 = 16.0;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RezSurface {
+    pub point: Vec3,
+    pub object: Option<Uuid>,
+}
+
+impl RezSurface {
+    pub(super) fn find(world: &crate::world::World, scene: &crate::scene::Scene, center: Vec3, half_height: f32) -> Option<Self> {
+        // Start just above the requested centre so points on a surface
+        // are pickable, without hitting a ceiling two metres overhead.
+        let start = center + Vec3::Z * 0.25;
+        let far = MAX_REZ_DROP + half_height + 0.25;
+        let (mut point, support) = scene.creation_surface(world, (start, -Vec3::Z), far, &mut Vec::new())?;
+        let object = if let Some(idx) = support {
+            let o = world.objects.get(idx)?;
+            if Some(o.key.region) != world.main_region || o.is_client_preview() || o.full_id.is_nil() {
+                return None;
+            }
+            build::contents_drop::surface_allowed(world, idx).ok()?;
+            Some(o.full_id)
+        } else {
+            // A probe that starts underground is not a ground intersection.
+            point.z = world.ground_height(point)?;
+            None
+        };
+        (point.is_finite() && point.z <= start.z && start.z - point.z <= far).then_some(Self { point, object })
+    }
+
+    pub(super) fn detail(self) -> Value {
+        json!({"position":self.point.to_array(),"object":self.object})
+    }
+
+    pub(super) fn missing(center: Vec3) -> Step {
+        Step::Finish(
+            json!({"ok":false,"error":"rez_no_surface","submitted":false,"target":center.to_array(),
+            "hint":"Choose a point just above loaded terrain or a visible platform in this region."}),
+        )
+    }
+}
+
+#[test]
+fn mcp_rez_finds_the_platform_below_an_airborne_target_and_addresses_that_prim() {
+    let (mut world, scene, idx) = crate::scene::picking::tests::scene_with_rez_platform();
+    crate::world::inventory::demo::seed(&mut world.inventory, world.agent_id);
+    let target = Vec3::new(140.0, 130.0, 2502.0);
+    let surface = RezSurface::find(&world, &scene, target, 0.0).expect("loaded sky platform");
+    let support = world.objects.get(idx).unwrap().full_id;
+    assert_eq!(surface.object, Some(support));
+    assert!(surface.point.abs_diff_eq(Vec3::new(140.0, 130.0, 2500.5), 0.001));
+    for path in [RezPath::Vertical, RezPath::Camera] {
+        let eye = path.origin(target, || target + Vec3::new(2.0, 0.0, 1.0));
+        let command = crate::app::inventory_drag::mcp_rez(
+            &world,
+            Uuid::from_u128(8100),
+            eye,
+            (surface.point, surface.object.and_then(|id| world.objects.index_of_uuid(&id))),
+            true,
+        )
+        .unwrap();
+        let BuildCmd::RezInventory(rez) = command else {
+            panic!("inventory rez")
+        };
+        assert_eq!(rez.target, support);
+        assert_eq!(rez.ray_start, eye);
+        assert_eq!(rez.ray_end, surface.point);
+        assert!(rez.ray_end.z < target.z && rez.selected && !rez.remove);
+    }
+    let miss = target + Vec3::X * 2.0;
+    assert!(RezSurface::find(&world, &scene, miss, 0.0).is_none());
+    assert!(RezSurface::find(&world, &scene, target + Vec3::Z * 20.0, 0.0).is_none());
+    let Step::Finish(reply) = RezSurface::missing(miss) else {
+        panic!("must not submit")
+    };
+    assert_eq!(reply["submitted"], false);
+    assert_eq!(reply["error"], "rez_no_surface");
+}
+
+#[test]
+fn mcp_rez_finds_ground_instead_of_sending_the_avatar_height_as_land() {
+    let (world, scene, _) = crate::scene::picking::tests::scene_with_rez_platform();
+    let mut target = Vec3::new(140.0, 130.0, 0.0);
+    let ground = world.ground_height(target).unwrap();
+    target.z = ground + 1.2;
+    let hit = RezSurface::find(&world, &scene, target, 0.0).unwrap();
+    assert!(hit.object.is_none());
+    assert_eq!(hit.point, Vec3::new(target.x, target.y, ground));
+    assert!(RezSurface::find(&world, &scene, target - Vec3::Z * 4.0, 0.0).is_none());
+}
+
 #[derive(Clone, Copy, Debug, serde::Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub(super) enum Placement {
@@ -79,14 +173,23 @@ fn forward_uses_avatar_heading_and_local_right() {
 
 // AlertMessage carries no transaction ID. Only report a refusal received
 // after this request, and never substitute a named failure for another item.
-struct RezFeedback {
+pub(super) struct RezFeedback {
     sent: Instant,
     name: String,
-    message: Option<String>,
+    pub(super) message: Option<String>,
     alert: u64,
 }
 
 impl RezFeedback {
+    pub(super) fn new(world: &crate::world::World, name: String) -> Self {
+        Self {
+            sent: Instant::now(),
+            name,
+            message: None,
+            alert: world.recent_alerts.back().map_or(0, |a| a.0),
+        }
+    }
+
     fn matches(&self, message: &str) -> bool {
         let lower = message.trim().to_lowercase();
         if !build::deep_perms::rez_refusal(&lower, "")
@@ -172,6 +275,7 @@ pub(super) struct Edit {
     pub check: super::materials::Check,
     swap: super::replace::Swap,
     rez_target: Option<Vec3>,
+    rez_surface: Option<RezSurface>,
     rez_feedback: Option<RezFeedback>,
     action: Action,
     tool: Option<Box<BuildTool>>,
@@ -607,6 +711,7 @@ impl Edit {
             check: Default::default(),
             swap: Default::default(),
             rez_target: None,
+            rez_surface: None,
             rez_feedback: None,
             before: None,
             lookup: None,
@@ -731,14 +836,14 @@ impl Edit {
                                 json!({"ok":false,"error":if candidate.is_some() { "ambiguous_rez_check_world" } else { "rez_refused" },
                                     "candidate_object":candidate.map(|(id,_)|id),
                                     "simulator_message":message,"untrusted":true,"item":item,
-                                    "rez_path":path,"target":target.to_array(),"check_world":true,
+                                    "rez_path":path,"target":target.to_array(),"surface":self.rez_surface.map(RezSurface::detail),"check_world":true,
                                     "correlation":"pending_rez","request_id_confirmed":false
                                 }),
                             ));
                         }
                     }
                     let Some((id, pos)) = candidate else { return Ok(Step::Wait) };
-                    if created.next().is_some() || pos.distance(target) > 16.0 {
+                    if created.next().is_some() || pos.distance(target) > MAX_REZ_DROP {
                         return Err("ambiguous_rez_check_world".into());
                     }
                     let Step::Finish(mut result) = inspect(app, id, false)? else {
@@ -746,6 +851,7 @@ impl Edit {
                     };
                     result["candidate"] = json!(true);
                     result["rez_path"] = json!(path);
+                    result["surface"] = json!(self.rez_surface.map(RezSurface::detail));
                     result["target"] = json!(target.to_array());
                     result["position_error_mm"] = json!(pos.distance(target) * 1000.0);
                     return Ok(Step::Finish(result));
@@ -753,23 +859,26 @@ impl Edit {
                 let inv = &app.world.inventory;
                 let key = actions::original(inv, *item).ok_or("unknown_item")?;
                 let item = inv.items.get(&key).ok_or("unknown_item")?;
-                if !build::contents_drop::copyable(item, app.world.agent_id) || !app.world.rlva_can_rez(None) {
+                if item.asset_type != 6 || !build::contents_drop::copyable(item, app.world.agent_id) || !app.world.rlva_can_rez(None) {
                     return Err("copyable_object_and_rez_permission_required".into());
                 }
+                let Some(surface) = RezSurface::find(&app.world, &app.scene, target, 0.0) else {
+                    return Ok(RezSurface::missing(target));
+                };
+                let support = surface
+                    .object
+                    .map(|id| app.world.objects.index_of_uuid(&id).ok_or("rez-no-surface"))
+                    .transpose()?;
                 let command = crate::app::inventory_drag::mcp_rez(
                     &app.world,
                     key,
                     path.origin(target, || app.camera.position),
-                    target,
+                    (surface.point, support),
                     app.settings.build.rez_under_land_group,
                 )?;
+                self.rez_surface = Some(surface);
                 self.before = Some(app.world.objects.iter().map(|(_, o)| o.full_id).collect());
-                self.rez_feedback = Some(RezFeedback {
-                    sent: Instant::now(),
-                    name: item.name.clone(),
-                    message: None,
-                    alert: app.world.recent_alerts.back().map_or(0, |a| a.0),
-                });
+                self.rez_feedback = Some(RezFeedback::new(&app.world, item.name.clone()));
                 Ok(Step::send(NetCommand::Build(command)))
             }
             Action::Link { objects } => {
@@ -824,9 +933,12 @@ impl Edit {
 
 impl App {
     pub(in crate::app) fn mcp_rez_feedback(&mut self, sent: Instant, event: &aurora_net::NetEvent) {
-        if let Some(Work::Object(edit)) = self.mcp.job.as_mut().map(|job| &mut job.work)
-            && let Some(receipt) = &mut edit.rez_feedback
-        {
+        let receipt = match self.mcp.job.as_mut().map(|job| &mut job.work) {
+            Some(Work::Object(edit)) => edit.rez_feedback.as_mut(),
+            Some(Work::WorldEdit(edit)) => edit.rez_feedback(),
+            _ => None,
+        };
+        if let Some(receipt) = receipt {
             let same_region = matches!(event, aurora_net::NetEvent::Chat(c) if c.region.is_some() && c.region == self.world.main_region);
             receipt.event(sent, event, same_region);
         }

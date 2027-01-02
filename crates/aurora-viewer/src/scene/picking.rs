@@ -4022,6 +4022,17 @@ pub(crate) mod tests {
         (world, scene, front, back)
     }
 
+    pub(crate) fn scene_with_rez_platform() -> (World, Scene, usize) {
+        let (mut world, mut scene, idx, _) = scene_with_two_objects();
+        let platform = world.objects.get_mut(idx).unwrap();
+        platform.position = Vec3::new(140.0, 130.0, 2500.0);
+        platform.rotation = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        scene.gpu[idx].center = platform.position;
+        scene.gpu[idx].radius = 1.0;
+        scene.pick.set(idx, super::super::hover::PickEntry::of(&scene.gpu[idx]));
+        (world, scene, idx)
+    }
+
     #[test]
     fn cannonball_checks_the_body_footprint_above_water_and_platform_support() {
         let (mut world, mut scene, front, back) = scene_with_two_objects();
